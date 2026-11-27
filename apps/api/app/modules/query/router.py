@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Depends, status
 
 from app.core.errors import AppError, ErrorCode
+from app.modules.identity.deps import get_current_active_user
 from app.modules.query.schemas import ClarifyRequest, ExportRequest, QueryStreamRequest
 
-router = APIRouter(tags=["query"])
+router = APIRouter(tags=["query"], dependencies=[Depends(get_current_active_user)])
 
 
 @router.post("/query/stream")

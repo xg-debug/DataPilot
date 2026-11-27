@@ -1,11 +1,16 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Depends, status
 
 from app.core.errors import AppError, ErrorCode
+from app.modules.identity.deps import get_current_active_user
 from app.modules.semantics.schemas import MetricUpsertRequest, TermUpsertRequest
 
-router = APIRouter(prefix="/datasets/{dataset_id}", tags=["semantics"])
+router = APIRouter(
+    prefix="/datasets/{dataset_id}",
+    tags=["semantics"],
+    dependencies=[Depends(get_current_active_user)],
+)
 
 
 @router.get("/terms")

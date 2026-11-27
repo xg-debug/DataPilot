@@ -12,8 +12,10 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.database import Base, create_db_engine, get_db
 from app.core.rate_limit import InMemoryRateLimiter, get_rate_limiter
+from app.core.storage import InMemoryObjectStorage, get_object_storage
 from app.main import app
 from app.modules.identity.mailer import InMemoryMailSender, get_mail_sender
+from app.modules.workers.events import InMemoryTaskEventBus, get_task_event_bus
 
 
 @pytest.fixture()
@@ -64,10 +66,22 @@ def rate_limiter() -> InMemoryRateLimiter:
 
 
 @pytest.fixture()
+def object_storage() -> InMemoryObjectStorage:
+    return InMemoryObjectStorage()
+
+
+@pytest.fixture()
+def task_event_bus() -> InMemoryTaskEventBus:
+    return InMemoryTaskEventBus()
+
+
+@pytest.fixture()
 def client(
     test_engine: Engine,
     mail_sender: InMemoryMailSender,
     rate_limiter: InMemoryRateLimiter,
+    object_storage: InMemoryObjectStorage,
+    task_event_bus: InMemoryTaskEventBus,
 ) -> Generator[TestClient, None, None]:
     testing_session_local = sessionmaker(bind=test_engine, autoflush=False, autocommit=False)
 
@@ -81,6 +95,8 @@ def client(
     app.dependency_overrides[get_db] = _override_get_db
     app.dependency_overrides[get_mail_sender] = lambda: mail_sender
     app.dependency_overrides[get_rate_limiter] = lambda: rate_limiter
+    app.dependency_overrides[get_object_storage] = lambda: object_storage
+    app.dependency_overrides[get_task_event_bus] = lambda: task_event_bus
 
     with TestClient(app) as test_client:
         yield test_client

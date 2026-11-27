@@ -21,6 +21,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
+from app.modules.identity import models as _identity_models  # noqa: F401
 
 _JSON_VARIANT = JSON().with_variant(JSONB(), "postgresql")
 

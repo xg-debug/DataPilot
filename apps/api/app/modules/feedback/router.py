@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Depends, status
 
 from app.core.errors import AppError, ErrorCode
 from app.modules.feedback.schemas import CreateFeedbackRequest, PatchFeedbackRequest
+from app.modules.identity.deps import get_current_active_user
 
-router = APIRouter(tags=["feedback"])
+router = APIRouter(tags=["feedback"], dependencies=[Depends(get_current_active_user)])
 
 
 @router.post("/query/{query_id}/feedback", status_code=status.HTTP_201_CREATED)

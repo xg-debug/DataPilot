@@ -58,6 +58,11 @@ class Settings(BaseSettings):
 
     # Rate limiting (P-01 / P1-04A)
     rate_limit_backend: str = "auto"
+
+    # Background task event bus & SSE (D-05 / P1-07)
+    task_event_bus_backend: str = "auto"
+    task_stream_ttl_seconds: int = 86400
+    task_sse_poll_ms: int = 500
     auth_rate_limit_window_seconds: int = 60
     auth_register_rate_limit: int = 5
     auth_login_rate_limit: int = 10
@@ -90,3 +95,16 @@ class Settings(BaseSettings):
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     return Settings()
+
+
+def validate_runtime_security(settings: Settings) -> None:
+    """Fail fast on insecure secrets or cookie configuration in production/staging."""
+    if settings.app_env.lower() not in {"production", "staging"}:
+        return
+
+    insecure_prefixes = ("dev-only-", "replace-with-")
+    secret = settings.jwt_secret_key.strip()
+    if len(secret) < 32 or secret.startswith(insecure_prefixes):
+        raise ValueError("Production/staging requires a strong JWT_SECRET_KEY (>= 32 chars).")
+    if not settings.refresh_cookie_secure:
+        raise ValueError("Production/staging requires REFRESH_COOKIE_SECURE=true.")

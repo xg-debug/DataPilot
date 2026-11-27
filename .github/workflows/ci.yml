@@ -1,0 +1,83 @@
+name: DataPilot CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  api-unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install API dependencies
+        run: python -m pip install --upgrade pip && pip install -e "apps/api[dev]"
+      - name: Ruff lint
+        run: ruff check apps/api
+      - name: Run API unit tests (SQLite)
+        run: pytest -v apps/api/tests
+
+  api-postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: datapilot_test
+          POSTGRES_USER: datapilot
+          POSTGRES_PASSWORD: datapilot_dev_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U datapilot -d datapilot_test"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+    env:
+      DATABASE_URL: postgresql+psycopg://datapilot:datapilot_dev_password@127.0.0.1:5432/datapilot_test
+      TEST_DATABASE_URL: postgresql+psycopg://datapilot:datapilot_dev_password@127.0.0.1:5432/datapilot_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install API dependencies
+        run: python -m pip install --upgrade pip && pip install -e "apps/api[dev]"
+      - name: Run Alembic migrations on PostgreSQL
+        working-directory: apps/api
+        run: alembic upgrade head
+      - name: Run API integration tests (PostgreSQL)
+        run: pytest -v apps/api/tests
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.25.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+      - name: Install web dependencies
+        run: pnpm --dir apps/web install --frozen-lockfile --config.minimum-release-age=0 --dangerously-allow-all-builds
+      - name: TypeScript typecheck
+        run: pnpm --dir apps/web typecheck
+      - name: Vite production build
+        run: pnpm --dir apps/web build
+
+  security-baseline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run security baseline check
+        run: python3 scripts/check_security_baseline.py

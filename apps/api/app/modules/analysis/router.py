@@ -1,11 +1,16 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Depends, status
 
 from app.core.errors import AppError, ErrorCode
 from app.modules.analysis.schemas import RerunAnalysisRequest, SaveAnalysisRequest
+from app.modules.identity.deps import get_current_active_user
 
-router = APIRouter(prefix="/analyses", tags=["analysis"])
+router = APIRouter(
+    prefix="/analyses",
+    tags=["analysis"],
+    dependencies=[Depends(get_current_active_user)],
+)
 
 
 @router.get("")

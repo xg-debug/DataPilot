@@ -32,7 +32,7 @@ services:
       retries: 5
 
   minio:
-    image: minio/minio:latest
+    image: pgsty/minio:latest
     container_name: datapilot-minio
     command: server /data --console-address ":9001"
     environment:
@@ -44,13 +44,14 @@ services:
     volumes:
       - minio_data:/data
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
-      interval: 15s
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 5s
 
   minio-init:
-    image: minio/mc:latest
+    image: pgsty/minio:latest
     container_name: datapilot-minio-init
     depends_on:
       minio:
@@ -87,7 +88,7 @@ services:
       - path: .env
         required: false
     environment:
-      DATABASE_URL: postgresql+psycopg://datapilot:datapilot_dev_password@postgres:5432/datapilot
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-datapilot}:${POSTGRES_PASSWORD:-datapilot_dev_password}@postgres:5432/${POSTGRES_DB:-datapilot}
       REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
@@ -124,7 +125,7 @@ services:
       - path: .env
         required: false
     environment:
-      DATABASE_URL: postgresql+psycopg://datapilot:datapilot_dev_password@postgres:5432/datapilot
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-datapilot}:${POSTGRES_PASSWORD:-datapilot_dev_password}@postgres:5432/${POSTGRES_DB:-datapilot}
       REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
@@ -146,11 +147,16 @@ services:
     image: node:22-alpine
     container_name: datapilot-web
     working_dir: /app
-    command: ["sh", "-c", "corepack enable && pnpm install && pnpm dev --host 0.0.0.0"]
+    command: ["sh", "-c", "corepack enable && corepack prepare pnpm@11.25.0 --activate && pnpm install --frozen-lockfile --config.minimum-release-age=0 --dangerously-allow-all-builds && ./node_modules/.bin/vite --host 0.0.0.0"]
+    environment:
+      CI: "true"
+      VITE_API_PROXY_TARGET: http://api:8000
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
     ports:
       - "5173:5173"
     volumes:
       - ./apps/web:/app
+      - web_node_modules:/app/node_modules
     depends_on:
       - api
 
@@ -158,3 +164,4 @@ volumes:
   pg_data:
   redis_data:
   minio_data:
+  web_node_modules:
