@@ -14,7 +14,10 @@ from app.core.database import Base, create_db_engine, get_db
 from app.core.rate_limit import InMemoryRateLimiter, get_rate_limiter
 from app.core.storage import InMemoryObjectStorage, get_object_storage
 from app.main import app
+from app.modules.datasets import models as _dataset_models  # noqa: F401
+from app.modules.datasets.mysql_inspector import InMemoryMySQLInspector, get_mysql_inspector
 from app.modules.identity.mailer import InMemoryMailSender, get_mail_sender
+from app.modules.semantics import models as _semantic_models  # noqa: F401
 from app.modules.workers.events import InMemoryTaskEventBus, get_task_event_bus
 
 
@@ -76,12 +79,18 @@ def task_event_bus() -> InMemoryTaskEventBus:
 
 
 @pytest.fixture()
+def mysql_inspector() -> InMemoryMySQLInspector:
+    return InMemoryMySQLInspector()
+
+
+@pytest.fixture()
 def client(
     test_engine: Engine,
     mail_sender: InMemoryMailSender,
     rate_limiter: InMemoryRateLimiter,
     object_storage: InMemoryObjectStorage,
     task_event_bus: InMemoryTaskEventBus,
+    mysql_inspector: InMemoryMySQLInspector,
 ) -> Generator[TestClient, None, None]:
     testing_session_local = sessionmaker(bind=test_engine, autoflush=False, autocommit=False)
 
@@ -97,6 +106,7 @@ def client(
     app.dependency_overrides[get_rate_limiter] = lambda: rate_limiter
     app.dependency_overrides[get_object_storage] = lambda: object_storage
     app.dependency_overrides[get_task_event_bus] = lambda: task_event_bus
+    app.dependency_overrides[get_mysql_inspector] = lambda: mysql_inspector
 
     with TestClient(app) as test_client:
         yield test_client

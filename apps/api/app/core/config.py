@@ -59,6 +59,17 @@ class Settings(BaseSettings):
     # Rate limiting (P-01 / P1-04A)
     rate_limit_backend: str = "auto"
 
+    # Datasource encryption & MySQL SSRF / timeouts (P2-03)
+    datasource_encryption_key: str = "replace-with-fernet-base64-key"
+    mysql_connect_timeout_seconds: int = 5
+    mysql_read_timeout_seconds: int = 15
+    mysql_allowed_ports_raw: str = Field(default="3306,3307,13306", alias="MYSQL_ALLOWED_PORTS")
+    mysql_allow_private_networks: bool = False
+
+    # Dataset CoW version leases & cleanup (P-08 / P2-06)
+    dataset_version_lease_ttl_seconds: int = 300
+    dataset_version_grace_seconds: int = 0
+
     # Background task event bus & SSE (D-05 / P1-07)
     task_event_bus_backend: str = "auto"
     task_stream_ttl_seconds: int = 86400
@@ -91,6 +102,15 @@ class Settings(BaseSettings):
     def cors_origins(self) -> List[str]:
         return [item.strip() for item in self.cors_origins_raw.split(",") if item.strip()]
 
+    @property
+    def mysql_allowed_ports(self) -> set[int]:
+        ports: set[int] = set()
+        for item in self.mysql_allowed_ports_raw.split(","):
+            part = item.strip()
+            if part.isdigit():
+                ports.add(int(part))
+        return ports or {3306}
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
@@ -108,3 +128,8 @@ def validate_runtime_security(settings: Settings) -> None:
         raise ValueError("Production/staging requires a strong JWT_SECRET_KEY (>= 32 chars).")
     if not settings.refresh_cookie_secure:
         raise ValueError("Production/staging requires REFRESH_COOKIE_SECURE=true.")
+    enc_key = settings.datasource_encryption_key.strip()
+    if len(enc_key) < 32 or enc_key.startswith(insecure_prefixes):
+        raise ValueError(
+            "Production/staging requires a strong DATASOURCE_ENCRYPTION_KEY (Fernet key)."
+        )

@@ -5,13 +5,20 @@ from logging.config import fileConfig
 
 from sqlalchemy import engine_from_config, pool
 
+import app.modules.datasets.models
 import app.modules.identity.models
+import app.modules.semantics.models
 import app.modules.workers.models
 from alembic import context
 from app.core.config import get_settings
 from app.core.database import Base
 
-_ = (app.modules.identity.models, app.modules.workers.models)
+_ = (
+    app.modules.identity.models,
+    app.modules.workers.models,
+    app.modules.datasets.models,
+    app.modules.semantics.models,
+)
 
 config = context.config
 if config.config_file_name is not None:

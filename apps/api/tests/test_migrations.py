@@ -28,6 +28,16 @@ def test_alembic_upgrade_downgrade_reupgrade(tmp_path: Path, monkeypatch) -> Non
             "auth_email_token",
             "auth_refresh_session",
             "background_task",
+            "datasource",
+            "dataset",
+            "dataset_version",
+            "dataset_version_ref",
+            "dataset_table",
+            "dataset_field",
+            "table_relation",
+            "semantic_term",
+            "metric_definition",
+            "sql_example",
             "alembic_version",
         }.issubset(tables)
     finally:
@@ -41,6 +51,8 @@ def test_alembic_upgrade_downgrade_reupgrade(tmp_path: Path, monkeypatch) -> Non
         assert "auth_email_token" not in tables_after_downgrade
         assert "auth_refresh_session" not in tables_after_downgrade
         assert "background_task" not in tables_after_downgrade
+        assert "dataset" not in tables_after_downgrade
+        assert "metric_definition" not in tables_after_downgrade
     finally:
         engine.dispose()
 
@@ -53,6 +65,16 @@ def test_alembic_upgrade_downgrade_reupgrade(tmp_path: Path, monkeypatch) -> Non
             "auth_email_token",
             "auth_refresh_session",
             "background_task",
+            "datasource",
+            "dataset",
+            "dataset_version",
+            "dataset_version_ref",
+            "dataset_table",
+            "dataset_field",
+            "table_relation",
+            "semantic_term",
+            "metric_definition",
+            "sql_example",
         }.issubset(tables_reupgraded)
     finally:
         engine.dispose()

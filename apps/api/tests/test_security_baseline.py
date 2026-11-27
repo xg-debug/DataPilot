@@ -116,9 +116,19 @@ def test_production_runtime_security_rejects_weak_defaults() -> None:
     with pytest.raises(ValueError, match="REFRESH_COOKIE_SECURE"):
         validate_runtime_security(insecure_cookie)
 
+    weak_enc = Settings(
+        app_env="production",
+        jwt_secret_key="a" * 48,
+        refresh_cookie_secure=True,
+        datasource_encryption_key="replace-with-fernet-base64-key",
+    )
+    with pytest.raises(ValueError, match="DATASOURCE_ENCRYPTION_KEY"):
+        validate_runtime_security(weak_enc)
+
     valid_prod = Settings(
         app_env="production",
         jwt_secret_key="x" * 48,
         refresh_cookie_secure=True,
+        datasource_encryption_key="y" * 44,
     )
     validate_runtime_security(valid_prod)
