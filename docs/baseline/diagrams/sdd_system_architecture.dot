@@ -1,0 +1,23 @@
+digraph G {
+  graph [bgcolor="white", rankdir=TB, nodesep="0.3", ranksep="0.48", pad="0.16", splines=polyline, fontname="Noto Sans CJK SC"];
+  node [shape=box, style="rounded,filled", fillcolor="#F3F7FC", color="#B9CBE1", penwidth=1.2, fontname="Noto Sans CJK SC", fontsize=13, margin="0.22,0.14"];
+  edge [color="#6584AA", penwidth=1.3, arrowsize=.7, fontname="Noto Sans CJK SC", fontsize=10];
+  ui [label="React · TypeScript · Ant Design\n工作台 / 数据集 / 智能问数 / 语义 / 我的分析", fillcolor="#DAEAFB", fontsize=16];
+  api [label="FastAPI 模块化单体\n邮箱认证 · 数据集 · 语义 · QueryPlan / SQL 安全 · 分析资产\n实时问数直接 SSE · 文件/任务鉴权", fillcolor="#153F6C", fontcolor="white", fontsize=15];
+  {rank=same; llm; pg; redis; mysql; worker; minio;}
+  llm [label="LLM / Embedding API\n统一配置 · 独立模型", fillcolor="#ECEAFE"];
+  pg [label="PostgreSQL + pgvector\n元数据 / Excel 版本 / 查询 / 快照", fillcolor="#E6F5EB"];
+  redis [label="Redis\nCelery Broker / Streams", fillcolor="#FFF0DB"];
+  mysql [label="MySQL 只读源库\n连接复用 · 仅授权表", fillcolor="#E6F5EB"];
+  worker [label="Celery Worker\n导入 / 替换 / 导出 / 清理", fillcolor="#FFF0DB"];
+  minio [label="MinIO 私有对象存储\n原始文件 / 临时对象 / 导出文件", fillcolor="#F4E9FF"];
+  ui -> api [label="HTTPS REST + 直接 SSE"];
+  api -> llm [label="生成 / 向量"];
+  api -> pg [label="权限 / 版本 / 持久化"];
+  api -> mysql [label="经校验的只读查询"];
+  api -> redis [label="进度事件"];
+  api -> minio [label="鉴权文件操作"];
+  worker -> redis [dir=both, label="任务 / 进度"];
+  worker -> pg [dir=both, label="任务状态 / 版本切换"];
+  worker -> minio [dir=both, label="导入 / 导出对象"];
+}

@@ -1,0 +1,11 @@
+{
+  "name": "datapilot-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "description": "DataPilot AI Intelligent Data Analysis Workbench (PRD V1.4 / SDD V1.2)",
+  "scripts": {
+    "dev:web": "pnpm --dir apps/web dev",
+    "build:web": "pnpm --dir apps/web build",
+    "typecheck:web": "pnpm --dir apps/web typecheck"
+  }
+}

@@ -1,0 +1,14 @@
+digraph G {
+graph [rankdir=TB, fontname="Noto Sans CJK SC", bgcolor="white", pad="0.25", nodesep="0.34", ranksep="0.48", splines=ortho];
+node [shape=box, style="rounded,filled", fontname="Noto Sans CJK SC", fontsize=12, color="#B8C7D9", fillcolor="#F4F7FB", fontcolor="#18324F", margin="0.17,0.11", penwidth=1.2];
+edge [color="#647A93", penwidth=1.35, arrowsize=0.7, fontname="Noto Sans CJK SC", fontsize=10, fontcolor="#43566C"];
+bench [label="黄金评测集\n标准问题 / 多轮 / 歧义 / 权限 / Schema 变化",fillcolor="#EAF1F8"];
+run [label="执行评测\n模型 / Prompt / S0-S3 / Bounded ReAct",fillcolor="#E7F4F0",color="#78A99B"];
+metric [label="指标统计\n语法 / 执行 / 结果 / 语义 / 安全 / 时延 / 成本",fillcolor="#E7F4F0",color="#78A99B"];
+report [label="版本对比报告\n指标变化与退化样本",fillcolor="#FFF4E6",color="#D7A15B"];
+case [label="Bad Case 分析\n定位指标、关联、过滤、生成或执行问题",fillcolor="#FCEDEE",color="#C87D83"];
+fix [label="修复与优化\n语义 / Prompt / 路由 / 工具策略",fillcolor="#F1ECF8",color="#9A83BC"];
+reg [label="回归验证\n确认准确率、安全和性能无不可接受退化",fillcolor="#E3F2E9",color="#5B9A73"];
+next [label="形成新版本基线\n进入下一轮评测",fillcolor="#EAF1F8"];
+bench -> run -> metric -> report -> case -> fix -> reg -> next;
+}

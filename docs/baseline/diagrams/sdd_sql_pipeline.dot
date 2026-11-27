@@ -1,0 +1,26 @@
+digraph G {
+graph [bgcolor="white",ranksep="0.55",nodesep="0.30",pad="0.16",fontname="Noto Sans CJK SC",splines=polyline];
+node [shape=box,style="rounded,filled",fillcolor="#F3F7FC",color="#B9CBE1",penwidth=1.2,fontname="Noto Sans CJK SC",fontsize=13,margin="0.20,0.12"];
+edge [color="#6584AA",penwidth=1.35,arrowsize=.7,fontname="Noto Sans CJK SC",fontsize=11];
+rankdir=TB; graph [ranksep="0.40"];
+   q [label="自然语言 + 已授权 Schema / 语义",fillcolor="#DDEBFB"];
+   p [label="QueryIntent → Resolved QueryPlan",fillcolor="#DDEBFB"];
+   route [label="SQLStrategyRouter",fillcolor="#153F6C",fontcolor="white",fontsize=16];
+   {rank=same; s0;s1;s2;s3;}
+   s0 [label="S0 Compiler\n确定性编译"];
+   s1 [label="S1 Direct\nLLM 直接生成"];
+   s2 [label="S2 Plan-First\n结构化规划"];
+   s3 [label="S3 Divide\n分治与 CTE"];
+   c [label="SQLCandidate + LLM 自检",fillcolor="#DFF0FF"];
+   guard [label="SQLGlot AST + 权限 / 关键业务规则",fillcolor="#FFF0DA"];
+   react [label="Bounded ReAct\n必要时工具补证",fillcolor="#EDE8FC"];
+   exe [label="SQL Executor\n只读 / 超时 / 限流",fillcolor="#DDF1E6"];
+   rec [label="RecoveryPolicy\n总计最多 2 次修复",fillcolor="#FFF0DA"];
+   result [label="Result Processor + SSE",fillcolor="#DDF1E6"];
+   q->p->route; route->{s0 s1 s2 s3}; {s0 s1 s2 s3}->c;
+   c->guard; guard->exe [label="通过"]; guard->react [label="证据不足",color="#8074B8"];
+   react->guard [label="补证后重检",color="#8074B8"];
+   guard->rec [label="可修复错误",color="#C19039"];
+   exe->rec [label="可修复执行错误",color="#C19039"];
+   rec->route [label="策略调整",style=dashed]; exe->result [label="成功"];
+}

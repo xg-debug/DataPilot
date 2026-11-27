@@ -1,0 +1,18 @@
+digraph G {
+ graph [bgcolor="white", rankdir=LR, ranksep="0.65", nodesep="0.28", pad="0.18", fontname="Noto Sans CJK SC", splines=polyline];
+ node [shape=box, style="rounded,filled", fillcolor="#F3F7FC", color="#B9CBE1", penwidth=1.2, fontname="Noto Sans CJK SC", fontsize=12, margin="0.18,0.11"];
+ edge [color="#6584AA", penwidth=1.2, arrowsize=.7];
+ user [label="app_user\nauth_email_token\nauth_refresh_session", fillcolor="#153F6C", fontcolor="white"];
+ ds [label="datasource / dataset\ndataset_version\ndataset_version_ref", fillcolor="#D9E9FA"];
+ schema [label="dataset_table\ndataset_field",fillcolor="#E6F5EB"];
+ sem [label="semantic_term\nmetric_definition\ntable_relation\nsql_example",fillcolor="#E8F2FF"];
+ ses [label="query_session\nquery_turn\nquery_attempt\nquery_plan_version",fillcolor="#DBF1E3"];
+ run [label="query_execution\nquery_result\nquery_clarification",fillcolor="#DBF1E3"];
+ sav [label="saved_analysis\n(名称可重复 / ID 唯一)",fillcolor="#F1EEFF"];
+ feedback [label="query_feedback\nPENDING→RESOLVED→CLOSED",fillcolor="#FFF0DA"];
+ job [label="background_task\nexport_job\n(格式/版本/执行时间)",fillcolor="#FFF0DA"];
+ user -> ds; user -> ses; user -> sav; user -> job;
+ ds -> schema; ds -> sem; ds -> ses; ds -> sav;
+ ds -> job [style=dashed]; schema -> sem [style=dashed];
+ ses -> run; run -> feedback; run -> sav [style=dashed];
+}

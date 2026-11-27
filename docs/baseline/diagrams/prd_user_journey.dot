@@ -1,0 +1,13 @@
+digraph G {
+graph [bgcolor="white",ranksep="0.55",nodesep="0.30",pad="0.16",fontname="Noto Sans CJK SC",splines=polyline];
+node [shape=box,style="rounded,filled",fillcolor="#F3F7FC",color="#B9CBE1",penwidth=1.2,fontname="Noto Sans CJK SC",fontsize=13,margin="0.20,0.12"];
+edge [color="#6584AA",penwidth=1.35,arrowsize=.7,fontname="Noto Sans CJK SC",fontsize=11];
+rankdir=TB; graph [ranksep="0.44",nodesep="0.32",splines=polyline];
+  a[label="01 注册 / 登录",fillcolor="#EAF1FF"];
+  b[label="02 创建数据集\nExcel / MySQL"];
+  c[label="03 查看 Schema\n确认基础语义"];
+  d[label="04 自然语言问数\n澄清 / 多轮追问",fillcolor="#DFF1FF"];
+  e[label="05 查看结果\n表格 / 图表"];
+  f[label="06 保存分析\n按原定义重跑",fillcolor="#E1F5EB"];
+  a->b->c->d->e->f;
+}

@@ -1,0 +1,49 @@
+digraph G {
+
+graph [fontname="Noto Sans CJK SC", bgcolor="white", pad="0.25", nodesep="0.28", ranksep="0.42", splines=ortho];
+node [shape=box, style="rounded,filled", fontname="Noto Sans CJK SC", fontsize=11, color="#B8C7D9", fillcolor="#F4F7FB", fontcolor="#18324F", margin="0.14,0.09", penwidth=1.2];
+edge [color="#647A93", penwidth=1.35, arrowsize=0.7, fontname="Noto Sans CJK SC", fontsize=9, fontcolor="#43566C"];
+
+rankdir=TB;
+subgraph cluster_user { label="用户入口"; color="#A8B9CC"; style="rounded"; fontsize=12; fontname="Noto Sans CJK SC";
+  u1 [label="业务人员"] ; u2 [label="数据分析师"];
+}
+subgraph cluster_product { label="产品工作台"; color="#2B527A"; style="rounded"; fontsize=12; fontname="Noto Sans CJK SC";
+  p1 [label="工作台
+快捷问数 · 最近数据集 · 最近分析 · 待处理事项", fillcolor="#EAF1F8"];
+  p2 [label="数据集管理
+Excel/CSV · MySQL · 表/视图授权 · Schema", fillcolor="#EAF1F8"];
+  p3 [label="语义管理
+术语 · 指标 · 字段权限 · 关联 · SQL 示例", fillcolor="#EAF1F8"];
+  p4 [label="智能问数
+会话 · 澄清 · 多轮追问 · 结果", fillcolor="#EAF1F8"];
+  p5 [label="我的分析
+定义 · 快照 · 重跑 · 另存为", fillcolor="#EAF1F8"];
+}
+subgraph cluster_ai { label="AI 问数能力（用户感知为一条完整查询流程）"; color="#4A8C83"; style="rounded"; fontsize=12; fontname="Noto Sans CJK SC";
+  a1 [label="QueryPlan
+指标 / 维度 / 过滤 / 关系 / 语义依据", fillcolor="#E7F4F0", color="#78A99B"];
+  a2 [label="SQL 多策略生成
+S0 Compiler · S1 Direct · S2 Plan-First · S3 Divide", fillcolor="#E7F4F0", color="#78A99B"];
+  a3 [label="按需 Bounded ReAct
+工具证据验证 · 有限调用", fillcolor="#E7F4F0", color="#78A99B"];
+  a4 [label="安全校验与执行反馈
+只读 · 授权表/字段 · 超时 · 有限修复", fillcolor="#E7F4F0", color="#78A99B"];
+}
+subgraph cluster_assets { label="数据与分析资产"; color="#C68A39"; style="rounded"; fontsize=12; fontname="Noto Sans CJK SC";
+  d1 [label="个人数据集
+文件内部存储 / MySQL 只读直连", fillcolor="#FFF4E6", color="#D7A15B"];
+  d2 [label="结果与会话
+每轮结果 · 历史会话 · 导出", fillcolor="#FFF4E6", color="#D7A15B"];
+  d3 [label="分析与反馈
+保存定义 · 快照 · 错题 · 精选案例", fillcolor="#FFF4E6", color="#D7A15B"];
+}
+subgraph cluster_foundation { label="平台基础能力（技术实现见 SDD）"; color="#8065A8"; style="rounded"; fontsize=12; fontname="Noto Sans CJK SC";
+  f1 [label="账号与权限"] ; f2 [label="模型服务
+生成模型 + Embedding"] ; f3 [label="PostgreSQL / MinIO"] ; f4 [label="Redis / Celery / SSE"];
+}
+u1 -> p1; u2 -> p1;
+p1 -> p2; p1 -> p4; p2 -> p3; p3 -> p4; p4 -> a1 -> a2 -> a4; a2 -> a3 [style=dashed,label="按需"];
+a4 -> d2; p2 -> d1; p3 -> d3; p5 -> d3; d1 -> a1; d3 -> a1 [style=dashed,label="语义/案例"];
+f1 -> p1 [style=dashed]; f2 -> a2 [style=dashed]; f3 -> d1 [style=dashed]; f3 -> d2 [style=dashed]; f4 -> p4 [style=dashed];
+}

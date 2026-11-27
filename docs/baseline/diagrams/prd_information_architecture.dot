@@ -1,0 +1,14 @@
+digraph G {
+graph [bgcolor="white",ranksep="0.55",nodesep="0.30",pad="0.16",fontname="Noto Sans CJK SC",splines=polyline];
+node [shape=box,style="rounded,filled",fillcolor="#F3F7FC",color="#B9CBE1",penwidth=1.2,fontname="Noto Sans CJK SC",fontsize=13,margin="0.20,0.12"];
+edge [color="#6584AA",penwidth=1.35,arrowsize=.7,fontname="Noto Sans CJK SC",fontsize=11];
+ rankdir=TB;
+  root [label="DataPilot · 通用 AI 数据分析平台",fillcolor="#153F6C",fontcolor="white",fontsize=19,margin="0.36,0.21"];
+  {rank=same; work; data; chat; sem; mine;}
+  work [label="工作台\n快捷问数 / 最近数据集\n最近分析 / 待处理"];
+  data [label="数据集\nExcel/CSV / MySQL\n表字段 / 更新管理"];
+  chat [label="智能问数\n多轮追问 / 澄清\n表格图表 / 导出",fillcolor="#DFF1FF"];
+  sem [label="语义管理\n术语 / 指标 / 表关联\nSQL 示例 / 反馈"];
+  mine [label="我的分析\n列表 / 重跑\n快照 / 另存为"];
+  root -> {work data chat sem mine};
+}

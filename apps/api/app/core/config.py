@@ -1,0 +1,92 @@
+from __future__ import annotations
+
+from functools import lru_cache
+from typing import List, Optional
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Application settings aligned with SDD V1.2 §13.2 & D-06 / P-10."""
+
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    app_env: str = "development"
+    app_name: str = "DataPilot"
+    api_prefix: str = "/api/v1"
+    cors_origins_raw: str = Field(
+        default="http://localhost:5173,http://127.0.0.1:5173",
+        alias="CORS_ORIGINS",
+    )
+
+    # PostgreSQL / Redis / MinIO
+    database_url: str = "postgresql+psycopg://datapilot:datapilot_dev_password@localhost:5432/datapilot"
+    redis_url: str = "redis://localhost:6379/0"
+    celery_broker_url: str = "redis://localhost:6379/1"
+    celery_result_backend: str = "redis://localhost:6379/2"
+
+    minio_endpoint: str = "localhost:9000"
+    minio_access_key: str = "minioadmin"
+    minio_secret_key: str = "minioadmin_dev_only"
+    minio_bucket: str = "datapilot-private"
+    minio_secure: bool = False
+    export_url_ttl_seconds: int = 900
+
+    # JWT / Cookie / Email (D-11 / P-01)
+    jwt_secret_key: str = "dev-only-secret-change-me"
+    jwt_algorithm: str = "HS256"
+    access_token_expire_minutes: int = 15
+    refresh_token_expire_days: int = 14
+    refresh_cookie_name: str = "dp_refresh_token"
+    refresh_cookie_secure: bool = False
+    refresh_cookie_samesite: str = "lax"
+    refresh_cookie_path: str = "/api/v1/auth"
+    refresh_cookie_domain: Optional[str] = None
+    email_verify_token_expire_minutes: int = 1440
+    password_reset_token_expire_minutes: int = 30
+
+    # Mail delivery (P-01 / P1-04A)
+    mail_provider: str = "console"
+    smtp_host: str = "localhost"
+    smtp_port: int = 1025
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_use_tls: bool = False
+    mail_from: str = "no-reply@datapilot.local"
+    frontend_base_url: str = "http://localhost:5173"
+
+    # Rate limiting (P-01 / P1-04A)
+    rate_limit_backend: str = "auto"
+    auth_rate_limit_window_seconds: int = 60
+    auth_register_rate_limit: int = 5
+    auth_login_rate_limit: int = 10
+    auth_resend_rate_limit: int = 3
+    auth_forgot_password_rate_limit: int = 3
+    auth_reset_password_rate_limit: int = 5
+    auth_verify_email_rate_limit: int = 10
+
+    # Configurable resource budgets (D-06 / P-10)
+    max_active_query_per_user: int = 2
+    sql_timeout_seconds: int = 60
+    query_timeout_seconds: int = 180
+    upload_max_mb: int = 100
+    import_max_sheets: int = 20
+    import_max_rows_per_table: int = 500_000
+    import_max_total_rows: int = 1_000_000
+    import_timeout_seconds: int = 300
+    result_initial_rows: int = 200
+    export_max_rows: int = 200_000
+    max_sql_repairs: int = 2
+    max_react_tool_batches: int = 2
+    few_shot_top_k: int = 3
+    few_shot_max_k: int = 5
+
+    @property
+    def cors_origins(self) -> List[str]:
+        return [item.strip() for item in self.cors_origins_raw.split(",") if item.strip()]
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()

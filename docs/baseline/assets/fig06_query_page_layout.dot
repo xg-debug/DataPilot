@@ -1,0 +1,33 @@
+digraph G {
+
+graph [fontname="Noto Sans CJK SC", bgcolor="white", pad="0.25", nodesep="0.34", ranksep="0.48", splines=ortho];
+node [shape=box, style="rounded,filled", fontname="Noto Sans CJK SC", fontsize=12, color="#B8C7D9", fillcolor="#F4F7FB", fontcolor="#18324F", margin="0.17,0.11", penwidth=1.2];
+edge [color="#647A93", penwidth=1.35, arrowsize=0.7, fontname="Noto Sans CJK SC", fontsize=10, fontcolor="#43566C"];
+
+graph [rankdir=LR, newrank=true, nodesep="0.30", ranksep="0.55"];
+subgraph cluster_left { label="左侧：会话列表"; color="#9FB3C9"; style="rounded"; fontsize=13; fontname="Noto Sans CJK SC"; rankdir=TB;
+ l1 [label="新建会话"];
+ l2 [label="历史会话搜索"];
+ l3 [label="会话列表
+标题 / 数据集 / 最近活动"];
+ l1 -> l2 -> l3;
+}
+subgraph cluster_center { label="中间：对话区"; color="#2B527A"; style="rounded"; fontsize=13; fontname="Noto Sans CJK SC"; rankdir=TB;
+ c1 [label="当前数据集标识
+一个会话绑定一个数据集",fillcolor="#EAF1F8"];
+ c2 [label="用户问题 / 澄清 / 执行状态",fillcolor="#E7F4F0",color="#78A99B"];
+ c3 [label="独立结果卡片
+表格 / 图表 / 追问 / 保存 / 导出 / 反馈",fillcolor="#E7F4F0",color="#78A99B"];
+ c4 [label="输入框 + 发送 / 取消",fillcolor="#EAF1F8"];
+ c1 -> c2 -> c3 -> c4;
+}
+subgraph cluster_right { label="右侧：按需展开分析依据"; color="#C68A39"; style="rounded"; fontsize=13; fontname="Noto Sans CJK SC"; rankdir=TB;
+ r1 [label="数据集 / 数据时间"];
+ r2 [label="指标 / 维度 / 过滤 / 关联"];
+ r3 [label="SQL 只读查看",fillcolor="#FFF4E6",color="#D7A15B"];
+ r1 -> r2 -> r3;
+}
+{rank=same; l1; c1; r1;}
+l3 -> c1 [style=dashed,label="打开会话"];
+c3 -> r1 [style=dashed,label="按需展开"];
+}

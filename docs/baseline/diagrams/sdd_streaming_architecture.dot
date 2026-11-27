@@ -1,0 +1,20 @@
+digraph G {
+graph [bgcolor="white",ranksep="0.55",nodesep="0.30",pad="0.16",fontname="Noto Sans CJK SC",splines=polyline];
+node [shape=box,style="rounded,filled",fillcolor="#F3F7FC",color="#B9CBE1",penwidth=1.2,fontname="Noto Sans CJK SC",fontsize=13,margin="0.20,0.12"];
+edge [color="#6584AA",penwidth=1.35,arrowsize=.7,fontname="Noto Sans CJK SC",fontsize=11];
+rankdir=LR; graph [nodesep="0.30",ranksep="0.45"];
+  ui [label="React",fillcolor="#153F6C",fontcolor="white",fontsize=16];
+  qapi [label="FastAPI Query API",fillcolor="#D9EAFB"];
+  q [label="Query Orchestrator\n生成 / SQL 执行",fillcolor="#E8F1FF"];
+  taskapi [label="FastAPI Task API\nGET task events",fillcolor="#D9EAFB"];
+  pg [label="PostgreSQL\n任务权威状态",fillcolor="#DFF2E4"];
+  redis [label="Redis Streams\n增量事件",fillcolor="#FFF0DA"];
+  worker [label="Celery Worker\n导入 / 导出 / 刷新",fillcolor="#FFF0DA"];
+  ui->qapi [label="POST + SSE",color="#2D75B6"];
+  qapi->q [label="直接执行",color="#2D75B6"];
+  ui->taskapi [label="GET SSE",color="#A47B31"];
+  taskapi->pg [label="读取当前状态"];
+  taskapi->redis [label="订阅任务进度"];
+  worker->redis [label="XADD"];
+  worker->pg [label="持久化",color="#4D9D73"];
+}

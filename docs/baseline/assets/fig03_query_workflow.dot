@@ -1,0 +1,53 @@
+digraph G {
+
+graph [fontname="Noto Sans CJK SC", bgcolor="white", pad="0.25", nodesep="0.28", ranksep="0.42", splines=ortho];
+node [shape=box, style="rounded,filled", fontname="Noto Sans CJK SC", fontsize=11, color="#B8C7D9", fillcolor="#F4F7FB", fontcolor="#18324F", margin="0.14,0.09", penwidth=1.2];
+edge [color="#647A93", penwidth=1.35, arrowsize=0.7, fontname="Noto Sans CJK SC", fontsize=9, fontcolor="#43566C"];
+
+rankdir=TB;
+q0 [label="用户提交自然语言问题",fillcolor="#EAF1F8"];
+q1 [label="前置检查
+登录态 · 数据集状态 · 会话绑定 · 授权表/字段",fillcolor="#EAF1F8"];
+q2 [label="语义解析与上下文继承
+识别指标、维度、过滤、时间、关系",fillcolor="#E7F4F0",color="#78A99B"];
+q3 [label="构建/增量修改 QueryPlan
+Draft → Resolved → Validated",fillcolor="#E7F4F0",color="#78A99B"];
+q4 [shape=diamond,label="关键口径是否明确？",fillcolor="#FFF4E6",color="#D7A15B"];
+q5 [label="澄清 / 确认指标候选
+用户补充后更新当前计划",fillcolor="#FFF4E6",color="#D7A15B"];
+q6 [label="选择 SQL 生成策略
+S0 Compiler / S1 Direct / S2 Plan-First / S3 Divide",fillcolor="#E7F4F0",color="#78A99B"];
+q7 [shape=diamond,label="是否需要工具证据？",fillcolor="#FFF4E6",color="#D7A15B"];
+q8 [label="Bounded ReAct
+按需调用工具，最多 2 批",fillcolor="#F1ECF8",color="#9A83BC"];
+q9 [label="SQL 安全与语义校验
+只读 · 授权对象 · 字段权限 · 关系 · 资源预算",fillcolor="#FCEDEE",color="#C87D83"];
+q10 [shape=diamond,label="校验通过？",fillcolor="#FFF4E6",color="#D7A15B"];
+q11 [label="SQL 执行与结果检查",fillcolor="#E7F4F0",color="#78A99B"];
+q12 [shape=diamond,label="执行成功？",fillcolor="#FFF4E6",color="#D7A15B"];
+q13 [label="有限修复
+最多 2 次自动修复",fillcolor="#FCEDEE",color="#C87D83"];
+q14 [label="结果展示
+表格/图表 · 分析依据 · SQL 可查看",fillcolor="#EAF1F8"];
+q15 [label="失败/取消/中断
+解释原因，不伪造结果",fillcolor="#FCEDEE",color="#C87D83"];
+q16 [label="追问 / 比较 / 保存 / 导出 / 反馈
+每轮结果独立保留",fillcolor="#EAF1F8"];
+q0 -> q1 -> q2 -> q3 -> q4;
+q4 -> q5 [label="否"];
+q5 -> q3 [label="补充后"];
+q4 -> q6 [label="是"];
+q6 -> q7;
+q7 -> q8 [label="是"];
+q7 -> q9 [label="否"];
+q8 -> q9;
+q9 -> q10;
+q10 -> q11 [label="通过"];
+q10 -> q15 [label="阻断"];
+q11 -> q12;
+q12 -> q14 [label="成功"];
+q12 -> q13 [label="可修复错误"];
+q13 -> q9 [label="预算内重试",style=dashed];
+q13 -> q15 [label="耗尽"];
+q14 -> q16;
+}

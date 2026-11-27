@@ -1,0 +1,29 @@
+digraph G {
+
+graph [fontname="Noto Sans CJK SC", bgcolor="white", pad="0.25", nodesep="0.34", ranksep="0.48", splines=ortho];
+node [shape=box, style="rounded,filled", fontname="Noto Sans CJK SC", fontsize=12, color="#B8C7D9", fillcolor="#F4F7FB", fontcolor="#18324F", margin="0.17,0.11", penwidth=1.2];
+edge [color="#647A93", penwidth=1.35, arrowsize=0.7, fontname="Noto Sans CJK SC", fontsize=10, fontcolor="#43566C"];
+
+rankdir=TB;
+s [label="选择 Excel/CSV
+检查文件格式与大小",fillcolor="#EAF1F8"];
+p [label="预览工作簿
+选择 Sheet / 查看表头和样例数据",fillcolor="#E7F4F0",color="#78A99B"];
+t [label="字段类型确认
+检查字段名、类型、样例值",fillcolor="#E7F4F0",color="#78A99B"];
+v [label="严格校验
+类型转换 / 空表头 / 重复列名 / 结构异常",fillcolor="#FFF4E6",color="#D7A15B"];
+d [shape=diamond,label="是否存在关键错误？",fillcolor="#FFF4E6",color="#D7A15B"];
+e [label="展示异常行、字段和值
+暂停导入，不静默丢弃数据",fillcolor="#FCEDEE",color="#C87D83"];
+r [label="用户修复文件或调整字段类型
+重新提交校验",fillcolor="#EAF1F8"];
+i [label="后台导入并展示任务进度",fillcolor="#E7F4F0",color="#78A99B"];
+ok [label="数据集可用
+生成 Schema 并进入问数",fillcolor="#E3F2E9",color="#5B9A73"];
+s -> p -> t -> v -> d;
+d -> e [label="是"];
+e -> r -> p [label="重新校验",style=dashed];
+d -> i [label="否"];
+i -> ok;
+}

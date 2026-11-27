@@ -1,0 +1,40 @@
+digraph G {
+
+graph [fontname="Noto Sans CJK SC", bgcolor="white", pad="0.25", nodesep="0.34", ranksep="0.48", splines=ortho];
+node [shape=box, style="rounded,filled", fontname="Noto Sans CJK SC", fontsize=12, color="#B8C7D9", fillcolor="#F4F7FB", fontcolor="#18324F", margin="0.17,0.11", penwidth=1.2];
+edge [color="#647A93", penwidth=1.35, arrowsize=0.7, fontname="Noto Sans CJK SC", fontsize=10, fontcolor="#43566C"];
+
+rankdir=TB;
+start [label="注册 / 登录",fillcolor="#EAF1F8"];
+home [label="进入工作台
+快捷问数 / 最近数据集 / 最近分析 / 待处理事项",fillcolor="#EAF1F8"];
+choose [shape=diamond,label="是否已有可用数据集？",fillcolor="#FFF4E6",color="#D7A15B"];
+create [label="创建数据集并选择数据来源",fillcolor="#EAF1F8"];
+file [label="Excel/CSV：上传文件、选择 Sheet、预览字段和类型",fillcolor="#E7F4F0",color="#78A99B"];
+mysql [label="MySQL：测试连接、AI 推荐相关表/视图",fillcolor="#E7F4F0",color="#78A99B"];
+select [label="用户审核选择表/视图
+确认当前数据集可问数范围",fillcolor="#E7F4F0",color="#78A99B"];
+ready [label="数据集可用
+检查 Schema、语义配置和待处理事项",fillcolor="#EAF1F8"];
+ask [label="新建会话并提问
+会话固定绑定一个数据集",fillcolor="#EAF1F8"];
+clarify [shape=diamond,label="是否需要澄清或确认指标？",fillcolor="#FFF4E6",color="#D7A15B"];
+reply [label="用户补充口径 / 确认临时指标",fillcolor="#FFF4E6",color="#D7A15B"];
+query [label="生成、校验并执行 SQL
+返回表格/图表和分析依据",fillcolor="#E7F4F0",color="#78A99B"];
+action [label="追问 / 比较 / 保存分析 / 导出 / 反馈",fillcolor="#EAF1F8"];
+end [label="完成本轮分析
+每轮结果独立保留，可回看与复用",fillcolor="#F1ECF8",color="#9A83BC"];
+start -> home -> choose;
+choose -> ready [label="有"];
+choose -> create [label="没有"];
+create -> file [label="文件"];
+create -> mysql [label="MySQL"];
+file -> ready [label="导入成功"];
+mysql -> select -> ready;
+ready -> ask -> clarify;
+clarify -> reply [label="需要"];
+reply -> clarify [label="补充后重新判断",style=dashed];
+clarify -> query [label="无需 / 已确认"];
+query -> action -> end;
+}

@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "datapilot-api"
+version = "0.1.0"
+description = "DataPilot FastAPI modular monolith and Celery worker (SDD V1.2)"
+requires-python = ">=3.9"
+dependencies = [
+  "fastapi>=0.115.0,<1.0.0",
+  "uvicorn[standard]>=0.32.0,<1.0.0",
+  "pydantic>=2.9.0,<3.0.0",
+  "pydantic-settings>=2.6.0,<3.0.0",
+  "sqlalchemy>=2.0.36,<3.0.0",
+  "alembic>=1.14.0,<2.0.0",
+  "psycopg[binary]>=3.2.0,<4.0.0",
+  "pymysql>=1.1.1,<2.0.0",
+  "sqlglot>=25.30.0,<27.0.0",
+  "celery>=5.4.0,<6.0.0",
+  "redis>=5.2.0,<6.0.0",
+  "minio>=7.2.10,<8.0.0",
+  "pyjwt>=2.10.0,<3.0.0",
+  "argon2-cffi>=23.1.0,<24.0.0",
+  "openpyxl>=3.1.5,<4.0.0",
+  "httpx>=0.27.2,<1.0.0",
+  "python-multipart>=0.0.17,<1.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3.0,<9.0.0",
+  "pytest-asyncio>=0.24.0,<1.0.0",
+  "ruff>=0.8.0,<1.0.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+
+[tool.ruff.lint]
+ignore = ["UP006", "UP035", "UP045"]
