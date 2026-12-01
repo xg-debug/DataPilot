@@ -97,7 +97,7 @@ async def register(
         email=user.email,
         user_status=UserStatus(user.status),
         verification_required=True,
-        message="账号已创建，请查收一次性邮箱验证链接完成激活。",
+        message="账号已创建，请查收邮箱中的 6 位数字验证码完成激活。",
     )
 
 
@@ -109,7 +109,8 @@ async def verify_email(
     limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> VerifyEmailResponse:
-    """Consume one-time verification token and activate account (AC-42)."""
+    """Consume one-time 6-digit verification code and activate account (AC-42)."""
+    normalized = normalize_email(payload.email)
     enforce_rate_limit(
         limiter,
         "auth:verify:ip",
@@ -117,7 +118,14 @@ async def verify_email(
         settings.auth_verify_email_rate_limit,
         settings.auth_rate_limit_window_seconds,
     )
-    user = service.verify_email_token(db=db, raw_token=payload.verification_token)
+    enforce_rate_limit(
+        limiter,
+        "auth:verify:email",
+        normalized,
+        settings.auth_verify_email_rate_limit,
+        settings.auth_rate_limit_window_seconds,
+    )
+    user = service.verify_email_code(db=db, email=normalized, code=payload.code)
     return VerifyEmailResponse(
         user=service.to_user_public(user),
         message="邮箱验证成功，账号已激活，请登录。",
@@ -160,7 +168,7 @@ async def resend_verification(
         email=normalized,
     )
     return AcceptedMessageResponse(
-        message="如果该邮箱处于待验证状态，系统已重新发送验证邮件。",
+        message="如果该邮箱处于待验证状态，系统已重新发送验证码邮件。",
     )
 
 
@@ -200,7 +208,7 @@ async def forgot_password(
         email=normalized,
     )
     return AcceptedMessageResponse(
-        message="如果该邮箱已注册且已激活，系统已发送一次性重置密码邮件。",
+        message="如果该邮箱已注册且已激活，系统已发送重置密码验证码邮件。",
     )
 
 
@@ -213,7 +221,8 @@ async def reset_password(
     limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> ResetPasswordResponse:
-    """Reset password using one-time RESET_PASSWORD token and revoke all refresh sessions (AC-43)."""
+    """Reset password using one-time 6-digit RESET_PASSWORD code and revoke all refresh sessions (AC-43)."""
+    normalized = normalize_email(payload.email)
     enforce_rate_limit(
         limiter,
         "auth:reset:ip",
@@ -221,15 +230,23 @@ async def reset_password(
         settings.auth_reset_password_rate_limit,
         settings.auth_rate_limit_window_seconds,
     )
-    revoked_count = service.reset_password_with_token(
+    enforce_rate_limit(
+        limiter,
+        "auth:reset:email",
+        normalized,
+        settings.auth_reset_password_rate_limit,
+        settings.auth_rate_limit_window_seconds,
+    )
+    revoked_count = service.reset_password_with_code(
         db=db,
-        raw_token=payload.reset_token,
+        email=normalized,
+        code=payload.code,
         new_password=payload.new_password,
     )
     _clear_refresh_cookie(response, settings)
     return ResetPasswordResponse(
         revoked_sessions=revoked_count,
-        message="密码重置成功，该账号下所有历史刷新会话已撤销，请使用新密码登录。",
+        message="密码重置成功，该账号下其他设备的登录状态已注销，请使用新密码登录。",
     )
 
 
@@ -331,7 +348,7 @@ async def logout(
     raw_refresh = request.cookies.get(settings.refresh_cookie_name)
     service.logout_session(db=db, raw_refresh=raw_refresh)
     _clear_refresh_cookie(response, settings)
-    return LogoutResponse(message="已退出登录，当前设备 Refresh 会话已撤销。")
+    return LogoutResponse(message="已安全退出当前设备的登录。")
 
 
 @router.get("/me", response_model=UserPublic)

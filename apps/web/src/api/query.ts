@@ -1,0 +1,355 @@
+import { ApiError, apiFetch, getAuthAccessToken, refreshAuthAccessToken } from './client';
+
+export interface QuerySessionSummary {
+  id: string;
+  dataset_id: string;
+  dataset_name?: string | null;
+  title: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ClarificationOption {
+  label: string;
+  value: string;
+  payload?: Record<string, unknown>;
+}
+
+export interface QueryClarificationPayload {
+  turn_id: string;
+  attempt_id: string;
+  clarification_id: string;
+  clarification_type: string;
+  question: string;
+  options: ClarificationOption[];
+  status: string;
+}
+
+export interface QueryResultPayload {
+  turn_id: string;
+  attempt_id?: string;
+  execution_id?: string | null;
+  result_id: string;
+  status: string;
+  row_count: number;
+  schema: Array<{ name: string; label: string; type: string }>;
+  preview_rows: Array<Record<string, unknown>>;
+  chart_recommendation?: {
+    chart_type: string;
+    x_field: string | null;
+    y_fields: string[];
+    empty?: boolean;
+  } | null;
+  sql_redacted: string;
+  duration_ms?: number | null;
+  plan_version: number;
+  is_temporary_metric: boolean;
+  basis?: string[];
+}
+
+export type PlanPatchOpType =
+  | 'add_filter'
+  | 'replace_filter'
+  | 'remove_filter'
+  | 'replace_time_range'
+  | 'add_dimension'
+  | 'remove_dimension'
+  | 'replace_metric'
+  | 'replace_sort'
+  | 'replace_limit'
+  | 'reset_plan';
+
+export interface PlanPatchOp {
+  op: PlanPatchOpType;
+  target_id?: string | null;
+  value?: unknown;
+}
+
+export interface PlanPatch {
+  base_plan_version: number;
+  operations: PlanPatchOp[];
+}
+
+export interface QueryPlanVersionSnapshot {
+  id: string;
+  version_no: number;
+  plan: Record<string, unknown>;
+  is_temporary_metric: boolean;
+  schema_revision: number;
+  semantic_revision: number;
+  created_at: string;
+}
+
+export interface QueryStreamHandlers {
+  onStage?: (data: { turn_id: string; attempt_id: string; stage: string; progress: number }) => void;
+  onClarification?: (data: QueryClarificationPayload) => void;
+  onResult?: (data: QueryResultPayload) => void;
+  onCancelled?: (data: { turn_id: string; attempt_id?: string; status: string }) => void;
+  onError?: (data: { turn_id?: string; error_code: string; message: string }) => void;
+}
+
+export async function createQuerySession(datasetId: string, title?: string): Promise<QuerySessionSummary> {
+  return apiFetch<QuerySessionSummary>('/api/v1/sessions', {
+    method: 'POST',
+    body: JSON.stringify({ dataset_id: datasetId, title }),
+  });
+}
+
+export async function listQuerySessions(): Promise<{ items: QuerySessionSummary[] }> {
+  return apiFetch<{ items: QuerySessionSummary[] }>('/api/v1/sessions');
+}
+
+export interface QuerySessionTurnDto {
+  id: string;
+  question: string;
+  parent_turn_id: string | null;
+  status: string;
+  created_at: string;
+  plan_version: number | null;
+  is_temporary_metric: boolean;
+  plan_summary: Record<string, unknown> | null;
+  clarification: {
+    id: string;
+    clarification_type: string;
+    question_text: string;
+    options: ClarificationOption[];
+    answer_text: string | null;
+    status: string;
+  } | null;
+  result: {
+    result_id: string;
+    execution_id: string | null;
+    row_count: number;
+    schema: Array<{ name: string; label: string; type: string }>;
+    preview_rows: Array<Record<string, unknown>>;
+    chart_recommendation?: {
+      chart_type: string;
+      x_field: string | null;
+      y_fields: string[];
+      empty?: boolean;
+    } | null;
+    sql_redacted: string;
+    duration_ms: number | null;
+  } | null;
+}
+
+export interface QuerySessionDetailDto extends QuerySessionSummary {
+  turns: QuerySessionTurnDto[];
+}
+
+export async function getQuerySessionDetail(sessionId: string): Promise<QuerySessionDetailDto> {
+  return apiFetch<QuerySessionDetailDto>(`/api/v1/sessions/${sessionId}`);
+}
+
+export async function deleteQuerySession(sessionId: string): Promise<{ deleted: boolean; session_id: string }> {
+  return apiFetch<{ deleted: boolean; session_id: string }>(`/api/v1/sessions/${sessionId}`, {
+    method: 'DELETE',
+  });
+}
+
+async function consumePostSse(
+  path: string,
+  body: Record<string, unknown>,
+  handlers: QueryStreamHandlers,
+  signal?: AbortSignal
+): Promise<void> {
+  const execute = async (tokenOverride?: string | null): Promise<Response> => {
+    const token = tokenOverride !== undefined ? tokenOverride : getAuthAccessToken();
+    const headers = new Headers({
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+    });
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+    return fetch(path, {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify(body),
+      signal,
+    });
+  };
+
+  let resp = await execute();
+  if (resp.status === 401) {
+    const newToken = await refreshAuthAccessToken();
+    if (newToken) {
+      resp = await execute(newToken);
+    }
+  }
+
+  if (!resp.ok) {
+    let errBody: Record<string, unknown> = {};
+    try {
+      errBody = (await resp.json()) as Record<string, unknown>;
+    } catch {
+      // ignore non-json
+    }
+    const err = (errBody.error ?? {}) as Record<string, unknown>;
+    throw new ApiError({
+      status: resp.status,
+      code: String(err.code ?? 'REQUEST_FAILED'),
+      message: String(err.message ?? `请求失败 (${resp.status})`),
+    });
+  }
+
+  const reader = resp.body?.getReader();
+  if (!reader) return;
+
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+
+  const dispatchBlock = (block: string) => {
+    const lines = block.split('\n');
+    let eventName = 'message';
+    const dataParts: string[] = [];
+    for (const line of lines) {
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataParts.push(line.slice(5).trim());
+      }
+    }
+    if (!dataParts.length) return;
+    const data = JSON.parse(dataParts.join('\n')) as Record<string, unknown>;
+    if (eventName === 'stage') handlers.onStage?.(data as never);
+    else if (eventName === 'clarification') handlers.onClarification?.(data as never);
+    else if (eventName === 'result') handlers.onResult?.(data as never);
+    else if (eventName === 'cancelled') handlers.onCancelled?.(data as never);
+    else if (eventName === 'error') handlers.onError?.(data as never);
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let sepIdx = buffer.indexOf('\n\n');
+    while (sepIdx !== -1) {
+      const block = buffer.slice(0, sepIdx).trim();
+      buffer = buffer.slice(sepIdx + 2);
+      if (block) dispatchBlock(block);
+      sepIdx = buffer.indexOf('\n\n');
+    }
+  }
+  if (buffer.trim()) {
+    dispatchBlock(buffer.trim());
+  }
+}
+
+export async function streamQuery(
+  payload: {
+    session_id: string;
+    dataset_id: string;
+    question: string;
+    base_plan_version?: number | null;
+    client_request_id: string;
+    plan_patch?: PlanPatch;
+  },
+  handlers: QueryStreamHandlers,
+  signal?: AbortSignal
+): Promise<void> {
+  return consumePostSse('/api/v1/query/stream', payload, handlers, signal);
+}
+
+export async function getTurnPlanVersions(
+  sessionId: string,
+  turnId: string
+): Promise<{ session_id: string; turn_id: string; items: QueryPlanVersionSnapshot[] }> {
+  return apiFetch(`/api/v1/sessions/${sessionId}/turns/${turnId}/plans`);
+}
+
+export async function clarifyQuery(
+  queryId: string,
+  payload: {
+    clarification_id: string;
+    answer: string;
+    selection?: Record<string, unknown>;
+    base_plan_version: number;
+    idempotency_key: string;
+  },
+  handlers: QueryStreamHandlers,
+  signal?: AbortSignal
+): Promise<void> {
+  return consumePostSse(`/api/v1/query/${queryId}/clarify`, payload, handlers, signal);
+}
+
+export async function cancelQueryTurn(queryId: string): Promise<{ turn_id: string; status: string }> {
+  return apiFetch<{ turn_id: string; status: string }>(`/api/v1/query/${queryId}/cancel`, {
+    method: 'POST',
+  });
+}
+
+export async function getQueryResult(resultId: string): Promise<QueryResultPayload> {
+  return apiFetch<QueryResultPayload>(`/api/v1/results/${resultId}`);
+}
+
+export async function getQueryResultRows(
+  resultId: string,
+  offset = 0,
+  limit = 50
+): Promise<{
+  result_id: string;
+  total_rows: number;
+  offset: number;
+  limit: number;
+  rows: Array<Record<string, unknown>>;
+}> {
+  return apiFetch(`/api/v1/results/${resultId}/rows?offset=${offset}&limit=${limit}`);
+}
+
+export async function getQueryResultSql(resultId: string): Promise<{
+  result_id: string;
+  execution_id: string;
+  sql_redacted: string;
+  duration_ms: number | null;
+  rows_returned: number;
+  read_only: boolean;
+}> {
+  return apiFetch(`/api/v1/results/${resultId}/sql`);
+}
+
+export interface ExportJobItem {
+  export_id: string;
+  task_id: string | null;
+  result_id: string | null;
+  dataset_id: string | null;
+  format: 'CSV' | 'XLSX';
+  scope: 'FULL_RESULT' | 'CURRENT_VIEW';
+  source_mode: 'EXCEL_VERSION' | 'MYSQL_REQUERY' | 'SAVED_SNAPSHOT';
+  source_dataset_version_id: string | null;
+  export_executed_at: string;
+  snapshot_id: string | null;
+  is_complete_coverage: boolean;
+  row_count: number;
+  filename: string;
+  object_key: string | null;
+  download_url: string | null;
+  requery_notice: string | null;
+  status: string;
+  created_at: string;
+}
+
+export async function exportQueryResult(
+  resultId: string,
+  payload: {
+    format: 'CSV' | 'XLSX';
+    scope: 'FULL_RESULT' | 'CURRENT_VIEW';
+    source_mode: 'EXCEL_VERSION' | 'MYSQL_REQUERY' | 'SAVED_SNAPSHOT';
+    snapshot_id?: string | null;
+    expected_version?: string | null;
+  }
+): Promise<ExportJobItem> {
+  return apiFetch(`/api/v1/results/${resultId}/export`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function listExportJobs(): Promise<{ items: ExportJobItem[]; total: number }> {
+  return apiFetch('/api/v1/exports');
+}
+
+export async function getExportJob(exportId: string): Promise<ExportJobItem> {
+  return apiFetch(`/api/v1/exports/${exportId}`);
+}

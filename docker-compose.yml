@@ -93,11 +93,14 @@ services:
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
       MINIO_ENDPOINT: minio:9000
-      MAIL_PROVIDER: smtp
-      SMTP_HOST: mailpit
-      SMTP_PORT: 1025
+      MAIL_PROVIDER: ${DOCKER_MAIL_PROVIDER:-smtp}
+      SMTP_HOST: ${DOCKER_SMTP_HOST:-mailpit}
+      SMTP_PORT: ${DOCKER_SMTP_PORT:-1025}
     ports:
       - "8000:8000"
+    volumes:
+      - ./apps/api/app:/app/app
+      - ./apps/api/alembic:/app/alembic
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz')"]
       interval: 10s
@@ -130,9 +133,12 @@ services:
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
       MINIO_ENDPOINT: minio:9000
-      MAIL_PROVIDER: smtp
-      SMTP_HOST: mailpit
-      SMTP_PORT: 1025
+      MAIL_PROVIDER: ${DOCKER_MAIL_PROVIDER:-smtp}
+      SMTP_HOST: ${DOCKER_SMTP_HOST:-mailpit}
+      SMTP_PORT: ${DOCKER_SMTP_PORT:-1025}
+    volumes:
+      - ./apps/api/app:/app/app
+      - ./apps/api/alembic:/app/alembic
     depends_on:
       postgres:
         condition: service_healthy

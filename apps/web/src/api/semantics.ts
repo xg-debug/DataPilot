@@ -59,8 +59,23 @@ export interface SqlExampleDto {
   affected_reason: string | null;
 }
 
+export interface SemanticsOverviewDto {
+  dataset_id: string;
+  schema_revision: number;
+  semantic_revision: number;
+  fields_total: number;
+  fields_active: number;
+  fields_draft: number;
+  fields_forbidden: number;
+  terms_count?: Record<string, number>;
+  metrics_count?: Record<string, number>;
+  relations_count?: Record<string, number>;
+  examples_count?: Record<string, number>;
+  [key: string]: unknown;
+}
+
 export function getSemanticsOverview(datasetId: string) {
-  return apiFetch<Record<string, unknown>>(
+  return apiFetch<SemanticsOverviewDto>(
     `/datasets/${encodeURIComponent(datasetId)}/semantics/overview`
   );
 }
@@ -187,5 +202,33 @@ export function updateSqlExample(
   return apiFetch<SqlExampleDto>(
     `/datasets/${encodeURIComponent(datasetId)}/sql-examples/${encodeURIComponent(exampleId)}`,
     { method: 'PATCH', body: JSON.stringify(payload) }
+  );
+}
+
+export function deleteTerm(datasetId: string, termId: string) {
+  return apiFetch<{ deleted: boolean; id?: string }>(
+    `/datasets/${encodeURIComponent(datasetId)}/terms/${encodeURIComponent(termId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export function deleteMetric(datasetId: string, metricId: string) {
+  return apiFetch<{ deleted: boolean; id?: string }>(
+    `/datasets/${encodeURIComponent(datasetId)}/metrics/${encodeURIComponent(metricId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export function deleteRelation(datasetId: string, relationId: string) {
+  return apiFetch<{ deleted: boolean; id?: string }>(
+    `/datasets/${encodeURIComponent(datasetId)}/relations/${encodeURIComponent(relationId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export function deleteSqlExample(datasetId: string, exampleId: string) {
+  return apiFetch<{ deleted: boolean; id?: string }>(
+    `/datasets/${encodeURIComponent(datasetId)}/sql-examples/${encodeURIComponent(exampleId)}`,
+    { method: 'DELETE' }
   );
 }

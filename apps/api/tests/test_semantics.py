@@ -3,7 +3,6 @@ from __future__ import annotations
 import io
 import re
 import uuid
-from urllib.parse import unquote
 
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
@@ -21,10 +20,10 @@ def _register_activate_and_login(
 ) -> str:
     reg = client.post("/api/v1/auth/register", json={"email": email, "password": password})
     assert reg.status_code == 202
-    match = re.search(r"token=([^\s\"&]+)", mail_sender.sent[-1].text_body)
+    match = re.search(r"验证码(?:为)?[：:]\s*(\d{6})", mail_sender.sent[-1].text_body)
     assert match is not None
-    token = unquote(match.group(1))
-    ver = client.post("/api/v1/auth/verify-email", json={"verification_token": token})
+    code = match.group(1)
+    ver = client.post("/api/v1/auth/verify-email", json={"email": email, "code": code})
     assert ver.status_code == 200
     login = client.post("/api/v1/auth/login", json={"email": email, "password": password})
     assert login.status_code == 200

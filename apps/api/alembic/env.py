@@ -5,8 +5,11 @@ from logging.config import fileConfig
 
 from sqlalchemy import engine_from_config, pool
 
+import app.modules.analysis.models
 import app.modules.datasets.models
+import app.modules.feedback.models
 import app.modules.identity.models
+import app.modules.query.models
 import app.modules.semantics.models
 import app.modules.workers.models
 from alembic import context
@@ -18,6 +21,9 @@ _ = (
     app.modules.workers.models,
     app.modules.datasets.models,
     app.modules.semantics.models,
+    app.modules.query.models,
+    app.modules.analysis.models,
+    app.modules.feedback.models,
 )
 
 config = context.config

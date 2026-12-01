@@ -1,8 +1,10 @@
 import { useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Alert,
   Button,
   Drawer,
+  Empty,
   Input,
   List,
   Modal,
@@ -14,8 +16,12 @@ import {
   message,
 } from 'antd';
 import { CheckOutlined, RedoOutlined } from '@ant-design/icons';
-import { usePrototypeStore } from '../store/usePrototypeStore';
-import type { FeedbackResolutionType, FeedbackStatus, QueryFeedback } from '../types/domain';
+import {
+  listAllFeedback,
+  patchFeedbackStatus,
+  type QueryFeedbackItem,
+} from '../api/feedback';
+import { ApiError } from '../api/client';
 
 const { Text } = Typography;
 
@@ -24,7 +30,7 @@ interface FeedbackDrawerProps {
   onClose: () => void;
 }
 
-function feedbackTag(status: FeedbackStatus) {
+function feedbackTag(status: QueryFeedbackItem['status']) {
   switch (status) {
     case 'PENDING':
       return <Tag color="warning">待处理</Tag>;
@@ -36,42 +42,83 @@ function feedbackTag(status: FeedbackStatus) {
 }
 
 export function FeedbackDrawer({ open, onClose }: FeedbackDrawerProps) {
-  const { feedbacks, resolveFeedback, closeFeedback, reopenFeedback } = usePrototypeStore();
-  const [filterStatus, setFilterStatus] = useState<'ALL' | FeedbackStatus>('ALL');
-  const [handlingItem, setHandlingItem] = useState<QueryFeedback | null>(null);
-  const [resType, setResType] = useState<FeedbackResolutionType>('FIXED');
+  const queryClient = useQueryClient();
+  const [filterStatus, setFilterStatus] = useState<'ALL' | QueryFeedbackItem['status']>('ALL');
+  const [handlingItem, setHandlingItem] = useState<QueryFeedbackItem | null>(null);
+  const [resType, setResType] = useState<'FIXED' | 'NO_FIX_NEEDED'>('FIXED');
   const [resNote, setResNote] = useState('');
 
+  const feedbackQuery = useQuery({
+    queryKey: ['feedback'],
+    queryFn: () => listAllFeedback(),
+    enabled: open,
+  });
+
+  const patchMutation = useMutation({
+    mutationFn: ({
+      feedbackId,
+      payload,
+    }: {
+      feedbackId: string;
+      payload: {
+        action: 'resolve' | 'close' | 'reopen';
+        resolution_type?: 'FIXED' | 'NO_FIX_NEEDED';
+        resolution_note?: string;
+      };
+    }) => patchFeedbackStatus(feedbackId, payload),
+    onSuccess: (_data, vars) => {
+      if (vars.payload.action === 'resolve') {
+        message.success('反馈已标记为“已处理”并记录结论');
+        setHandlingItem(null);
+        setResNote('');
+      } else if (vars.payload.action === 'close') {
+        message.success('反馈已归档关闭');
+      } else {
+        message.info('已重新打开为“待处理”，旧处理履历已保留');
+      }
+      void queryClient.invalidateQueries({ queryKey: ['feedback'] });
+      void queryClient.invalidateQueries({ queryKey: ['workspace-summary'] });
+    },
+    onError: (err) => {
+      message.error(err instanceof ApiError ? err.message : '操作失败');
+    },
+  });
+
+  const feedbacks = feedbackQuery.data?.items || [];
   const filtered =
     filterStatus === 'ALL' ? feedbacks : feedbacks.filter((f) => f.status === filterStatus);
 
   const handleConfirmResolve = () => {
     if (!handlingItem) return;
     if (!resNote.trim()) {
-      message.warning('请填写处理结论说明（P-06 要求必须记录修正或无需修正理由）');
+      message.warning('请填写处理结论说明（需注明修正动作或无需修正理由）');
       return;
     }
-    resolveFeedback(handlingItem.id, resType, resNote.trim());
-    message.success('反馈已标记为“已处理”并记录结论');
-    setHandlingItem(null);
-    setResNote('');
+    patchMutation.mutate({
+      feedbackId: handlingItem.id,
+      payload: {
+        action: 'resolve',
+        resolution_type: resType,
+        resolution_note: resNote.trim(),
+      },
+    });
   };
 
   return (
-    <Drawer title="用户反馈与错题追踪（轻量三态闭环）" width={580} open={open} onClose={onClose}>
+    <Drawer title="用户反馈与错题追踪（轻量三态闭环）" width={600} open={open} onClose={onClose}>
       <Alert
         type="info"
         showIcon
         style={{ marginBottom: 14 }}
-        message="P-06 三态流转与精选案例门控"
-        description="状态流转：待处理 → 已处理（记录修正/无需修正结论）→ 已关闭（支持重新打开回到待处理）。注意：标记为已处理或已关闭不会自动将 SQL 晋升为 Few-shot 正向示例，必须单独人工确认。"
+        message="纠错反馈三态处理规范"
+        description="状态支持：待处理 → 已处理（记录修正/无需修正结论）→ 已关闭（支持重新打开）。处理反馈不会自动将 SQL 加入推荐示例库，如需加入请前往“语义管理”单独人工确认。"
       />
 
       <Segmented
         block
         style={{ marginBottom: 16 }}
         value={filterStatus}
-        onChange={(v) => setFilterStatus(v as 'ALL' | FeedbackStatus)}
+        onChange={(v) => setFilterStatus(v as 'ALL' | QueryFeedbackItem['status'])}
         options={[
           { label: `全部 (${feedbacks.length})`, value: 'ALL' },
           { label: `待处理 (${feedbacks.filter((f) => f.status === 'PENDING').length})`, value: 'PENDING' },
@@ -80,101 +127,127 @@ export function FeedbackDrawer({ open, onClose }: FeedbackDrawerProps) {
         ]}
       />
 
-      <List
-        dataSource={filtered}
-        renderItem={(item) => (
-          <List.Item
-            key={item.id}
-            style={{
-              background: '#fff',
-              border: '1px solid #E2E8F0',
-              borderRadius: 10,
-              padding: 14,
-              marginBottom: 12,
-              display: 'block',
-            }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <Space>
-                {feedbackTag(item.status)}
-                <Tag color="blue">{item.reasonType}</Tag>
+      {filtered.length === 0 ? (
+        <Empty description="暂无匹配反馈记录" />
+      ) : (
+        <List
+          loading={feedbackQuery.isLoading}
+          dataSource={filtered}
+          renderItem={(item) => (
+            <List.Item
+              key={item.id}
+              style={{
+                background: '#fff',
+                border: '1px solid #E2E8F0',
+                borderRadius: 10,
+                padding: 14,
+                marginBottom: 12,
+                display: 'block',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <Space wrap>
+                  {feedbackTag(item.status)}
+                  <Tag color={item.feedback_type === 'accurate' ? 'green' : 'volcano'}>
+                    {item.feedback_type === 'accurate' ? '准确' : '纠错'}
+                  </Tag>
+                  {item.reason_type && <Tag color="blue">{item.reason_type}</Tag>}
+                </Space>
                 <Text type="secondary" style={{ fontSize: 12 }}>
-                  Plan v{item.planVersion}
+                  {new Date(item.created_at).toLocaleString()}
                 </Text>
-              </Space>
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                {item.createdAt}
-              </Text>
-            </div>
+              </div>
 
-            <div style={{ marginTop: 8 }}>
-              <Text strong>原问题：{item.question}</Text>
-            </div>
-            <div style={{ marginTop: 4 }}>
-              <Text type="secondary">反馈说明：{item.comment || '无'}</Text>
-            </div>
-            <div style={{ marginTop: 4 }}>
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                所属数据集：{item.datasetName}
-              </Text>
-            </div>
-
-            {item.resolutionNote && (
-              <Alert
-                type="success"
-                style={{ marginTop: 8 }}
-                message={`处理结论（${item.resolutionType === 'FIXED' ? '已修正' : '无需修正'}）`}
-                description={item.resolutionNote}
-              />
-            )}
-
-            <div style={{ marginTop: 10, display: 'flex', gap: 8 }}>
-              {item.status === 'PENDING' && (
-                <Button
-                  size="small"
-                  type="primary"
-                  icon={<CheckOutlined />}
-                  onClick={() => {
-                    setHandlingItem(item);
-                    setResType('FIXED');
-                    setResNote('');
+              <div style={{ marginTop: 8 }}>
+                <Text strong>原问题：{item.question || '（无原问题记录）'}</Text>
+              </div>
+              <div style={{ marginTop: 4 }}>
+                <Text type="secondary">反馈说明：{item.comment || '无'}</Text>
+              </div>
+              <div style={{ marginTop: 4 }}>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  所属数据集：{item.dataset_name || item.dataset_id || '已清理'}
+                </Text>
+              </div>
+              {item.sql_redacted && (
+                <pre
+                  style={{
+                    marginTop: 8,
+                    padding: '6px 10px',
+                    background: '#F8FAFC',
+                    borderRadius: 6,
+                    fontSize: 12,
+                    overflowX: 'auto',
                   }}
                 >
-                  记录处理结论
-                </Button>
+                  {item.sql_redacted}
+                </pre>
               )}
-              {item.status === 'RESOLVED' && (
-                <Button
-                  size="small"
-                  onClick={() => {
-                    closeFeedback(item.id);
-                    message.success('反馈已归档关闭');
-                  }}
-                >
-                  归档关闭
-                </Button>
+
+              {item.resolution_note && (
+                <Alert
+                  type="success"
+                  style={{ marginTop: 8 }}
+                  message={`处理结论（${item.resolution_type === 'FIXED' ? '已修正' : '无需修正'}）`}
+                  description={item.resolution_note}
+                />
               )}
-              {item.status === 'CLOSED' && (
-                <Button
-                  size="small"
-                  icon={<RedoOutlined />}
-                  onClick={() => {
-                    reopenFeedback(item.id);
-                    message.info('已重新打开为“待处理”，旧处理履历已保留');
-                  }}
-                >
-                  重新打开
-                </Button>
-              )}
-            </div>
-          </List.Item>
-        )}
-      />
+
+              <div style={{ marginTop: 10, display: 'flex', gap: 8 }}>
+                {item.status === 'PENDING' && (
+                  <Button
+                    size="small"
+                    type="primary"
+                    icon={<CheckOutlined />}
+                    onClick={() => {
+                      setHandlingItem(item);
+                      setResType('FIXED');
+                      setResNote('');
+                    }}
+                  >
+                    记录处理结论
+                  </Button>
+                )}
+                {item.status === 'RESOLVED' && (
+                  <Button
+                    size="small"
+                    loading={patchMutation.isPending}
+                    onClick={() =>
+                      patchMutation.mutate({
+                        feedbackId: item.id,
+                        payload: { action: 'close' },
+                      })
+                    }
+                  >
+                    归档关闭
+                  </Button>
+                )}
+                {item.status === 'CLOSED' && (
+                  <Button
+                    size="small"
+                    icon={<RedoOutlined />}
+                    loading={patchMutation.isPending}
+                    onClick={() =>
+                      patchMutation.mutate({
+                        feedbackId: item.id,
+                        payload: { action: 'reopen' },
+                      })
+                    }
+                  >
+                    重新打开
+                  </Button>
+                )}
+              </div>
+            </List.Item>
+          )}
+        />
+      )}
 
       <Modal
         title="处理查询反馈（记录结论）"
         open={Boolean(handlingItem)}
         onOk={handleConfirmResolve}
+        confirmLoading={patchMutation.isPending}
         onCancel={() => setHandlingItem(null)}
         okText="确认标记已处理"
         cancelText="取消"

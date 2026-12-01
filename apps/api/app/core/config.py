@@ -43,8 +43,8 @@ class Settings(BaseSettings):
     refresh_cookie_samesite: str = "lax"
     refresh_cookie_path: str = "/api/v1/auth"
     refresh_cookie_domain: Optional[str] = None
-    email_verify_token_expire_minutes: int = 1440
-    password_reset_token_expire_minutes: int = 30
+    email_verify_token_expire_minutes: int = 10
+    password_reset_token_expire_minutes: int = 10
 
     # Mail delivery (P-01 / P1-04A)
     mail_provider: str = "console"
@@ -97,6 +97,13 @@ class Settings(BaseSettings):
     max_react_tool_batches: int = 2
     few_shot_top_k: int = 3
     few_shot_max_k: int = 5
+    result_cache_max_rows: int = 2000
+
+    # OpenAI-compatible LLM gateway (P3-02 / AC-39)
+    llm_api_base: str = ""
+    llm_api_key: str = ""
+    llm_model: str = ""
+    llm_timeout_seconds: int = 45
 
     @property
     def cors_origins(self) -> List[str]:

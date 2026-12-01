@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Alert,
   Button,
@@ -20,47 +21,107 @@ import {
   LinkOutlined,
   MessageOutlined,
   PlusOutlined,
+  ReloadOutlined,
   SearchOutlined,
 } from '@ant-design/icons';
-import { usePrototypeStore } from '../../store/usePrototypeStore';
+import {
+  deleteDataset,
+  deleteDatasource,
+  listDatasets,
+  listDatasources,
+  type DatasetDto,
+  type DatasourceDto,
+} from '../../api/datasets';
+import { createQuerySession } from '../../api/query';
+import { ApiError } from '../../api/client';
 import { DatasetStatusTag } from '../../components/StatusTag';
-import type { Dataset, MySQLDatasource } from '../../types/domain';
 
 const { Text } = Typography;
 
 export function DatasetsPage() {
   const navigate = useNavigate();
-  const { datasets, datasources, deleteDataset, deleteDatasource, createSession } =
-    usePrototypeStore();
+  const queryClient = useQueryClient();
 
   const [keyword, setKeyword] = useState('');
   const [sourceFilter, setSourceFilter] = useState<string>('ALL');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
-  const [deletingDataset, setDeletingDataset] = useState<Dataset | null>(null);
+  const [deletingDataset, setDeletingDataset] = useState<DatasetDto | null>(null);
+
+  const datasetsQuery = useQuery({
+    queryKey: ['datasets'],
+    queryFn: () => listDatasets(),
+  });
+
+  const datasourcesQuery = useQuery({
+    queryKey: ['datasources'],
+    queryFn: () => listDatasources(),
+  });
+
+  const deleteDatasetMutation = useMutation({
+    mutationFn: (id: string) => deleteDataset(id),
+    onSuccess: (res) => {
+      message.success(
+        res.preserved_datasource_id
+          ? '已删除数据集。关联分析已标记为“数据集已删除”，共享 MySQL 连接已独立保留。'
+          : '已删除数据集，并清理专属语义、向量及私有文件对象。'
+      );
+      setDeletingDataset(null);
+      void queryClient.invalidateQueries({ queryKey: ['datasets'] });
+      void queryClient.invalidateQueries({ queryKey: ['datasources'] });
+      void queryClient.invalidateQueries({ queryKey: ['analyses'] });
+      void queryClient.invalidateQueries({ queryKey: ['workspace-summary'] });
+    },
+    onError: (err) => {
+      message.error(err instanceof ApiError ? err.message : '删除数据集失败');
+    },
+  });
+
+  const deleteDatasourceMutation = useMutation({
+    mutationFn: (id: string) => deleteDatasource(id),
+    onSuccess: () => {
+      message.success('已显式删除该 MySQL 连接');
+      void queryClient.invalidateQueries({ queryKey: ['datasources'] });
+    },
+    onError: (err) => {
+      if (err instanceof ApiError && err.status === 409) {
+        Modal.error({
+          title: `无法删除 MySQL 连接 (${err.code})`,
+          content: err.message,
+        });
+      } else {
+        message.error(err instanceof ApiError ? err.message : '删除连接失败');
+      }
+    },
+  });
+
+  const startSessionMutation = useMutation({
+    mutationFn: (datasetId: string) => createQuerySession(datasetId),
+    onSuccess: (sess) => {
+      navigate('/query', {
+        state: { sessionId: sess.id, datasetId: sess.dataset_id },
+      });
+    },
+    onError: (err) => {
+      message.error(err instanceof ApiError ? err.message : '创建会话失败');
+    },
+  });
+
+  const datasets = datasetsQuery.data?.items || [];
+  const datasources = datasourcesQuery.data?.items || [];
 
   const filteredDatasets = datasets.filter((d) => {
     const matchKw =
       !keyword.trim() || d.name.toLowerCase().includes(keyword.trim().toLowerCase());
-    const matchSource = sourceFilter === 'ALL' || d.sourceType === sourceFilter;
+    const matchSource = sourceFilter === 'ALL' || d.source_type === sourceFilter;
     const matchStatus = statusFilter === 'ALL' || d.status === statusFilter;
     return matchKw && matchSource && matchStatus;
   });
 
-  const handleConfirmDeleteDataset = () => {
-    if (!deletingDataset) return;
-    deleteDataset(deletingDataset.id);
-    message.success(
-      `已删除数据集「${deletingDataset.name}」。关联分析已标为“数据源已删除”；共享 MySQL 连接未被级联删除（P-09）。`
-    );
-    setDeletingDataset(null);
-  };
-
-  const handleTryDeleteDatasource = (conn: MySQLDatasource) => {
-    const res = deleteDatasource(conn.id);
-    if (!res.ok) {
+  const handleTryDeleteDatasource = (conn: DatasourceDto) => {
+    if (conn.referencing_dataset_count > 0) {
       Modal.error({
-        title: '无法删除 MySQL 连接（DATASOURCE_IN_USE）',
-        content: res.message,
+        title: '无法删除 MySQL 连接',
+        content: `当前仍有 ${conn.referencing_dataset_count} 个数据集正在引用「${conn.name}」，请先删除关联数据集后再试。`,
       });
       return;
     }
@@ -69,7 +130,7 @@ export function DatasetsPage() {
       content: `连接「${conn.name}」当前引用数为 0。确认后将永久删除加密连接凭证。`,
       okText: '确认删除连接',
       okButtonProps: { danger: true },
-      onOk: () => message.success('已显式删除该 MySQL 连接'),
+      onOk: () => deleteDatasourceMutation.mutateAsync(conn.id),
     });
   };
 
@@ -78,9 +139,20 @@ export function DatasetsPage() {
       <Tabs
         defaultActiveKey="datasets"
         tabBarExtraContent={
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => navigate('/datasets/new')}>
-            新建数据集
-          </Button>
+          <Space>
+            <Button
+              icon={<ReloadOutlined />}
+              onClick={() => {
+                void datasetsQuery.refetch();
+                void datasourcesQuery.refetch();
+              }}
+            >
+              刷新
+            </Button>
+            <Button type="primary" icon={<PlusOutlined />} onClick={() => navigate('/datasets/new')}>
+              新建数据集
+            </Button>
+          </Space>
         }
         items={[
           {
@@ -121,8 +193,9 @@ export function DatasetsPage() {
                   />
                 </Space>
 
-                <Table<Dataset>
+                <Table<DatasetDto>
                   rowKey="id"
+                  loading={datasetsQuery.isLoading}
                   dataSource={filteredDatasets}
                   pagination={false}
                   columns={[
@@ -138,39 +211,45 @@ export function DatasetsPage() {
                           >
                             {rec.name}
                           </Button>
-                          <div style={{ fontSize: 12, color: 'var(--dp-text-muted)' }}>
-                            {rec.description}
-                          </div>
+                          {rec.description && (
+                            <div style={{ fontSize: 12, color: '#64748B' }}>{rec.description}</div>
+                          )}
                         </div>
                       ),
                     },
                     {
-                      title: '数据来源',
-                      dataIndex: 'sourceType',
-                      width: 140,
-                      render: (v, rec) => (
+                      title: '来源类型',
+                      dataIndex: 'source_type',
+                      render: (v: string, rec) => (
                         <Space>
-                          <Tag color={v === 'MYSQL' ? 'purple' : 'blue'}>{v}</Tag>
-                          {rec.activeVersionLabel && <Tag>{rec.activeVersionLabel}</Tag>}
+                          <Tag color={v === 'MYSQL' ? 'geekblue' : v === 'EXCEL' ? 'blue' : 'cyan'}>
+                            {v}
+                          </Tag>
+                          {rec.active_version_label && (
+                            <Tag color="geekblue">{rec.active_version_label}</Tag>
+                          )}
                         </Space>
                       ),
                     },
                     {
-                      title: '授权表/视图',
-                      dataIndex: 'tableCount',
+                      title: '表 / Sheet 数',
+                      dataIndex: 'table_count',
                       width: 110,
-                      render: (v) => `${v} 个`,
+                    },
+                    {
+                      title: '修订版本',
+                      width: 140,
+                      render: (_, rec) => (
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          Schema v{rec.schema_revision} / 语义 v{rec.semantic_revision}
+                        </Text>
+                      ),
                     },
                     {
                       title: '状态',
                       dataIndex: 'status',
                       width: 110,
-                      render: (s) => <DatasetStatusTag status={s} />,
-                    },
-                    {
-                      title: '最近更新时间',
-                      dataIndex: 'updatedAt',
-                      width: 170,
+                      render: (s: string) => <DatasetStatusTag status={s} />,
                     },
                     {
                       title: '操作',
@@ -190,10 +269,8 @@ export function DatasetsPage() {
                             ghost
                             icon={<MessageOutlined />}
                             disabled={rec.status !== 'AVAILABLE'}
-                            onClick={() => {
-                              const s = createSession(rec.id);
-                              if (s) navigate('/query');
-                            }}
+                            loading={startSessionMutation.isPending}
+                            onClick={() => startSessionMutation.mutate(rec.id)}
                           >
                             问数
                           </Button>
@@ -215,72 +292,72 @@ export function DatasetsPage() {
           },
           {
             key: 'datasources',
-            label: `MySQL 只读连接管理 (${datasources.length})`,
+            label: `MySQL 连接管理 (${datasources.length})`,
             children: (
               <Space direction="vertical" size="middle" style={{ width: '100%' }}>
                 <Alert
                   type="info"
                   showIcon
-                  message="P-09 共享连接保护规则"
-                  description="一个 MySQL 连接可被多个数据集复用（各自独立选择表和语义）。删除数据集仅解除引用，不会自动删除连接；当连接仍被至少 1 个数据集引用时，服务端阻断删除（DATASOURCE_IN_USE）。"
+                  message="数据源引用保护机制"
+                  description="MySQL 连接作为独立资产加密持久化；当任意数据集引用该连接时禁止删除；删除数据集不会自动删除底层连接，仅当无数据集引用且手动确认后才会清除凭证。"
                 />
-                <Table<MySQLDatasource>
+
+                <Table<DatasourceDto>
                   rowKey="id"
+                  loading={datasourcesQuery.isLoading}
                   dataSource={datasources}
                   pagination={false}
                   columns={[
                     {
                       title: '连接名称',
                       dataIndex: 'name',
-                      render: (v, rec) => (
+                      render: (name: string) => (
                         <Space>
-                          <LinkOutlined />
-                          <Text strong>{v}</Text>
-                          {rec.status === 'CONNECTED' ? (
-                            <Tag color="success">只读正常</Tag>
-                          ) : (
-                            <Tag color="error">连接异常</Tag>
-                          )}
+                          <LinkOutlined style={{ color: '#2563EB' }} />
+                          <Text strong>{name}</Text>
                         </Space>
                       ),
                     },
                     {
-                      title: '目标库地址（密码永不回显）',
+                      title: '主机与库名',
                       render: (_, rec) => (
-                        <span className="dp-mono">
-                          {rec.username}@{rec.host}:{rec.port}/{rec.database}
-                        </span>
+                        <Text code>{`${rec.host}:${rec.port}/${rec.database}`}</Text>
                       ),
                     },
                     {
-                      title: '关联数据集引用数',
-                      render: (_, rec) => {
-                        const refs = datasets.filter((d) => d.datasourceId === rec.id);
-                        return (
-                          <Space wrap>
-                            <Tag color={refs.length > 0 ? 'blue' : 'default'}>
-                              {refs.length} 个数据集
-                            </Tag>
-                            {refs.map((r) => (
-                              <Text key={r.id} type="secondary" style={{ fontSize: 12 }}>
-                                {r.name}
-                              </Text>
-                            ))}
-                          </Space>
-                        );
-                      },
+                      title: '只读账号',
+                      dataIndex: 'username',
+                    },
+                    {
+                      title: '引用数据集数',
+                      dataIndex: 'referencing_dataset_count',
+                      render: (count: number) => (
+                        <Tag color={count > 0 ? 'blue' : 'default'}>
+                          {count > 0 ? `${count} 个引用中` : '0（可显式删除）'}
+                        </Tag>
+                      ),
+                    },
+                    {
+                      title: '连接状态',
+                      dataIndex: 'status',
+                      render: (s: string) =>
+                        s === 'CONNECTED' ? (
+                          <Tag color="success">只读连通</Tag>
+                        ) : (
+                          <Tag color="error">连接异常</Tag>
+                        ),
                     },
                     {
                       title: '操作',
-                      width: 140,
                       render: (_, rec) => (
                         <Button
                           size="small"
                           danger
                           icon={<DeleteOutlined />}
+                          loading={deleteDatasourceMutation.isPending}
                           onClick={() => handleTryDeleteDatasource(rec)}
                         >
-                          显式删除连接
+                          删除连接
                         </Button>
                       ),
                     },
@@ -293,31 +370,26 @@ export function DatasetsPage() {
       />
 
       <Modal
-        title="确认删除数据集？"
+        title="确认删除数据集"
         open={Boolean(deletingDataset)}
-        onOk={handleConfirmDeleteDataset}
+        confirmLoading={deleteDatasetMutation.isPending}
+        onOk={() => deletingDataset && deleteDatasetMutation.mutate(deletingDataset.id)}
         onCancel={() => setDeletingDataset(null)}
         okText="确认删除"
         okButtonProps={{ danger: true }}
         cancelText="取消"
       >
-        <Space direction="vertical" size="small">
-          <Text strong>即将删除数据集：{deletingDataset?.name}</Text>
-          <Alert
-            type="warning"
-            showIcon
-            message="PRD §4.3.8 生命周期清理说明"
-            description={
-              <ul style={{ margin: 0, paddingLeft: 18 }}>
-                <li>删除后不可继续问数，私有导出链接立即失效。</li>
-                <li>清理内部物理表、结果快照、敏感 SQL 参数及精选 SQL 向量索引。</li>
-                <li>已保存的分析保留非敏感定义摘要，状态标记为“数据源已删除”且不可重跑。</li>
-                <li>
-                  <strong>不会自动删除</strong>共享 MySQL 连接，也不删除底层 MySQL 源库数据（P-09）。
-                </li>
-              </ul>
-            }
-          />
+        <Space direction="vertical">
+          <Text>
+            即将删除数据集 <Text strong>{deletingDataset?.name}</Text>：
+          </Text>
+          <ul style={{ margin: 0, paddingLeft: 20, color: '#475569' }}>
+            <li>将同步停用该数据集下全部语义配置与精选 SQL 示例，并清理专属导出/结果文件。</li>
+            <li>关联「我的分析」将保留静态定义并标记为“数据集已删除”，不会再尝试对已删除数据重跑。</li>
+            {deletingDataset?.source_type === 'MYSQL' && (
+              <li>关联的 MySQL 数据源连接将独立保留，不会自动级联删除。</li>
+            )}
+          </ul>
         </Space>
       </Modal>
     </Card>

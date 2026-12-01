@@ -52,10 +52,10 @@ export function register(email: string, password: string): Promise<RegisterRespo
   });
 }
 
-export function verifyEmail(verificationToken: string): Promise<VerifyEmailResponse> {
+export function verifyEmail(email: string, code: string): Promise<VerifyEmailResponse> {
   return apiFetch<VerifyEmailResponse>('/auth/verify-email', {
     method: 'POST',
-    body: JSON.stringify({ verification_token: verificationToken }),
+    body: JSON.stringify({ email, code }),
     skipAuthRefresh: true,
   });
 }
@@ -99,12 +99,13 @@ export function forgotPassword(email: string): Promise<AcceptedMessageResponse> 
 }
 
 export function resetPassword(
-  resetToken: string,
+  email: string,
+  code: string,
   newPassword: string
 ): Promise<ResetPasswordResponse> {
   return apiFetch<ResetPasswordResponse>('/auth/reset-password', {
     method: 'POST',
-    body: JSON.stringify({ reset_token: resetToken, new_password: newPassword }),
+    body: JSON.stringify({ email, code, new_password: newPassword }),
     skipAuthRefresh: true,
   });
 }

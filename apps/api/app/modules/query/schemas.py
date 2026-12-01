@@ -25,13 +25,14 @@ class MetricRef(BaseModel):
 class DimensionRef(BaseModel):
     model_config = ConfigDict(extra="forbid")
     field_id: str
+    alias: Optional[str] = None
 
 
 class FilterCondition(BaseModel):
     model_config = ConfigDict(extra="forbid")
     field_id: str
-    op: Literal["eq", "neq", "gt", "gte", "lt", "lte", "in", "like"]
-    value: Any
+    op: Literal["eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "like", "is_null", "is_not_null"]
+    value: Any = None
 
 
 class TimeRangeSpec(BaseModel):
@@ -65,6 +66,8 @@ class ResolvedQueryPlan(BaseModel):
     limit: Optional[int] = Field(default=200, ge=1, le=10000)
     schema_revision: int = Field(..., ge=1)
     semantic_revision: int = Field(..., ge=0)
+    clarified_fields: Dict[str, Any] = Field(default_factory=dict)
+    is_temporary_metric: bool = False
 
 
 class PlanPatchOp(BaseModel):
@@ -91,16 +94,71 @@ class PlanPatch(BaseModel):
     operations: List[PlanPatchOp] = Field(default_factory=list)
 
 
+class SQLConstructionStep(BaseModel):
+    """Structured step inside S2 Plan-First SQLConstructionPlan (SDD §6.1 / §6.5)."""
+
+    model_config = ConfigDict(extra="forbid")
+    step_id: str = Field(..., min_length=1, max_length=64)
+    kind: Literal["read", "filter", "join", "aggregate", "window", "cte", "sort", "limit"]
+    description: str = Field(..., min_length=1, max_length=500)
+    target_tables: List[str] = Field(default_factory=list)
+    output_grain: str = ""
+
+
+class SQLConstructionPlan(BaseModel):
+    """Inspectable structural SQL execution plan produced by S2."""
+
+    model_config = ConfigDict(extra="forbid")
+    summary: str = Field(..., min_length=1, max_length=500)
+    join_path: List[str] = Field(default_factory=list)
+    uses_cte: bool = False
+    uses_window: bool = False
+    output_grain: str = ""
+    steps: List[SQLConstructionStep] = Field(default_factory=list)
+
+
+class SubtaskNode(BaseModel):
+    """Single subtask node in S3 Divide-and-Conquer DAG (SDD §6.5)."""
+
+    model_config = ConfigDict(extra="forbid")
+    subtask_id: str = Field(..., min_length=1, max_length=64)
+    description: str = Field(..., min_length=1, max_length=500)
+    depends_on: List[str] = Field(default_factory=list)
+    output_grain: str = ""
+    cte_name: str = ""
+
+
+class SubtaskDAG(BaseModel):
+    """Directed acyclic decomposition graph synthesized by S3 into single CTE SQL."""
+
+    model_config = ConfigDict(extra="forbid")
+    summary: str = Field(..., min_length=1, max_length=500)
+    final_grain: str = ""
+    combination_strategy: str = "cte_pipeline"
+    nodes: List[SubtaskNode] = Field(default_factory=list)
+
+
 class SQLCandidate(BaseModel):
     """Generated SQL candidate; never trusted until validated by SqlGuard (SDD §6.3)."""
 
     model_config = ConfigDict(extra="forbid")
     strategy: str
     sql: str
-    dialect: Literal["postgresql", "mysql"]
+    dialect: Literal["postgresql", "mysql", "sqlite"] = "postgresql"
     params: Dict[str, Any] = Field(default_factory=dict)
-    plan_version: int = Field(..., ge=1)
+    plan_version: int = Field(default=1, ge=1)
     referenced_metric_ids: List[str] = Field(default_factory=list)
+    referenced_tables: List[str] = Field(default_factory=list)
+    referenced_fields: List[str] = Field(default_factory=list)
+    confidence: float = 1.0
+    construction_plan: Optional[Dict[str, Any]] = None
+    subtask_dag: Optional[Dict[str, Any]] = None
+
+
+class SessionCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    dataset_id: str
+    title: Optional[str] = Field(default=None, max_length=200)
 
 
 class QueryStreamRequest(BaseModel):
@@ -110,13 +168,15 @@ class QueryStreamRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=2000)
     base_plan_version: Optional[int] = None
     client_request_id: str = Field(..., min_length=8, max_length=128)
+    plan_patch: Optional[PlanPatch] = None
 
 
 class ClarifyRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     clarification_id: str
     answer: str = Field(..., min_length=1, max_length=2000)
-    base_plan_version: int = Field(..., ge=1)
+    selection: Optional[Dict[str, Any]] = None
+    base_plan_version: int = Field(default=1, ge=1)
     idempotency_key: str = Field(..., min_length=8, max_length=128)
 
 

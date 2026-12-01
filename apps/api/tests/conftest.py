@@ -14,9 +14,14 @@ from app.core.database import Base, create_db_engine, get_db
 from app.core.rate_limit import InMemoryRateLimiter, get_rate_limiter
 from app.core.storage import InMemoryObjectStorage, get_object_storage
 from app.main import app
+from app.modules.analysis import models as _analysis_models  # noqa: F401
 from app.modules.datasets import models as _dataset_models  # noqa: F401
 from app.modules.datasets.mysql_inspector import InMemoryMySQLInspector, get_mysql_inspector
+from app.modules.feedback import models as _feedback_models  # noqa: F401
 from app.modules.identity.mailer import InMemoryMailSender, get_mail_sender
+from app.modules.query import models as _query_models  # noqa: F401
+from app.modules.query.concurrency import QueryConcurrencyManager, get_concurrency_manager
+from app.modules.query.execution.executor import get_mysql_query_runner
 from app.modules.semantics import models as _semantic_models  # noqa: F401
 from app.modules.workers.events import InMemoryTaskEventBus, get_task_event_bus
 
@@ -83,6 +88,35 @@ def mysql_inspector() -> InMemoryMySQLInspector:
     return InMemoryMySQLInspector()
 
 
+class InMemoryMySQLQueryRunner:
+    """In-memory mock runner for MySQL query execution tests."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+        self.next_columns: list[str] = ["channel", "total_amount"]
+        self.next_rows: list[dict] = [{"channel": "App", "total_amount": 320}]
+
+    def execute_query(self, **kwargs):
+        from app.modules.query.execution.executor import ExecutionOutput
+
+        self.calls.append(kwargs)
+        return ExecutionOutput(
+            columns=list(self.next_columns),
+            rows=[dict(r) for r in self.next_rows],
+            duration_ms=12,
+        )
+
+
+@pytest.fixture()
+def mysql_query_runner() -> InMemoryMySQLQueryRunner:
+    return InMemoryMySQLQueryRunner()
+
+
+@pytest.fixture()
+def concurrency_manager() -> QueryConcurrencyManager:
+    return QueryConcurrencyManager()
+
+
 @pytest.fixture()
 def client(
     test_engine: Engine,
@@ -91,6 +125,8 @@ def client(
     object_storage: InMemoryObjectStorage,
     task_event_bus: InMemoryTaskEventBus,
     mysql_inspector: InMemoryMySQLInspector,
+    mysql_query_runner: InMemoryMySQLQueryRunner,
+    concurrency_manager: QueryConcurrencyManager,
 ) -> Generator[TestClient, None, None]:
     testing_session_local = sessionmaker(bind=test_engine, autoflush=False, autocommit=False)
 
@@ -107,6 +143,8 @@ def client(
     app.dependency_overrides[get_object_storage] = lambda: object_storage
     app.dependency_overrides[get_task_event_bus] = lambda: task_event_bus
     app.dependency_overrides[get_mysql_inspector] = lambda: mysql_inspector
+    app.dependency_overrides[get_mysql_query_runner] = lambda: mysql_query_runner
+    app.dependency_overrides[get_concurrency_manager] = lambda: concurrency_manager
 
     with TestClient(app) as test_client:
         yield test_client

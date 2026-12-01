@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+import json
+import re
+from functools import lru_cache
+from typing import Any, Dict, Optional, Protocol
+
+import httpx
+from fastapi import status
+
+from app.core.config import Settings, get_settings
+from app.core.errors import AppError, ErrorCode
+from app.modules.query.planner.service import PlannerContext
+from app.modules.query.schemas import ResolvedQueryPlan, SQLCandidate
+
+
+class LLMClient(Protocol):
+    """Protocol for OpenAI-compatible chat completion SQL generation."""
+
+    def generate_sql_candidate(self, *, system_prompt: str, user_prompt: str) -> Dict[str, Any]: ...
+
+
+class OpenAICompatibleLLMClient:
+    """OpenAI-compatible REST gateway client raising 503 MODEL_UNAVAILABLE when unconfigured/down."""
+
+    def __init__(self, settings: Optional[Settings] = None) -> None:
+        self._settings = settings or get_settings()
+
+    def generate_sql_candidate(self, *, system_prompt: str, user_prompt: str) -> Dict[str, Any]:
+        api_base = (self._settings.llm_api_base or "").strip()
+        model = (self._settings.llm_model or "").strip()
+        api_key = (self._settings.llm_api_key or "").strip()
+        if not api_base or not model:
+            raise AppError(
+                code=ErrorCode.MODEL_UNAVAILABLE,
+                message="当前未配置可用大模型服务，请配置 LLM_API_BASE 与 LLM_MODEL 后重试。",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        url = f"{api_base.rstrip('/')}/chat/completions"
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        payload = {
+            "model": model,
+            "temperature": 0.0,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        try:
+            with httpx.Client(timeout=self._settings.llm_timeout_seconds) as client:
+                resp = client.post(url, headers=headers, json=payload)
+        except httpx.HTTPError as exc:
+            raise AppError(
+                code=ErrorCode.MODEL_UNAVAILABLE,
+                message=f"大模型网关调用失败: {exc}",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            ) from exc
+
+        if resp.status_code >= 400:
+            raise AppError(
+                code=ErrorCode.MODEL_UNAVAILABLE,
+                message=f"大模型网关返回异常状态 ({resp.status_code})。",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        try:
+            body = resp.json()
+            content = str(body["choices"][0]["message"]["content"] or "").strip()
+        except Exception as exc:
+            raise AppError(
+                code=ErrorCode.MODEL_UNAVAILABLE,
+                message="大模型返回格式无效。",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            ) from exc
+
+        return _parse_llm_sql_response(content)
+
+
+def _parse_llm_sql_response(content: str) -> Dict[str, Any]:
+    cleaned = content.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json|sql)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict) and isinstance(parsed.get("sql"), str):
+            out: Dict[str, Any] = {
+                "sql": parsed["sql"].strip(),
+                "params": parsed.get("params") if isinstance(parsed.get("params"), dict) else {},
+            }
+            if isinstance(parsed.get("construction_plan"), dict):
+                out["construction_plan"] = parsed["construction_plan"]
+            if isinstance(parsed.get("subtask_dag"), dict):
+                out["subtask_dag"] = parsed["subtask_dag"]
+            if isinstance(parsed.get("clarification_required"), dict):
+                out["clarification_required"] = parsed["clarification_required"]
+            return out
+    except json.JSONDecodeError:
+        pass
+
+    return {"sql": cleaned, "params": {}}
+
+
+@lru_cache(maxsize=1)
+def get_llm_client() -> LLMClient:
+    return OpenAICompatibleLLMClient(get_settings())
+
+
+class S1DirectGenerator:
+    """Direct NL-to-SQL and bounded SQL repair generator strictly scoped to trusted semantic context."""
+
+    def __init__(self, llm_client: LLMClient) -> None:
+        self._llm = llm_client
+
+    def generate(
+        self,
+        *,
+        question: str,
+        plan: ResolvedQueryPlan,
+        context: PlannerContext,
+        previous_error: Optional[str] = None,
+        previous_sql: Optional[str] = None,
+        few_shot_examples: Optional[list[Dict[str, Any]]] = None,
+        evidence_notes: Optional[list[Dict[str, Any]]] = None,
+    ) -> SQLCandidate:
+        system_prompt = (
+            "You are a read-only SQL compiler for DataPilot. "
+            "Output ONLY valid JSON: {\"sql\": \"SELECT ...\", \"params\": {}}. "
+            "Rules:\n"
+            "1. Only emit a single read-only SELECT or WITH CTE statement.\n"
+            "2. Use ONLY the tables, allowed columns, relations, and metrics in the provided schema.\n"
+            "3. Never emit DML, DDL, multiple statements, or system catalog tables.\n"
+            "4. Use named parameters like :p_1 when filtering values when appropriate."
+        )
+        user_payload: Dict[str, Any] = {
+            "question": question,
+            "resolved_plan": plan.model_dump(mode="json"),
+            "trusted_schema": context.llm_context_payload,
+        }
+        if few_shot_examples:
+            user_payload["few_shot_examples"] = few_shot_examples
+        if evidence_notes:
+            user_payload["evidence_notes"] = evidence_notes
+        if previous_error and previous_sql:
+            user_payload["repair_instruction"] = {
+                "previous_sql": previous_sql,
+                "error_feedback": previous_error,
+            }
+
+        raw = self._llm.generate_sql_candidate(
+            system_prompt=system_prompt,
+            user_prompt=json.dumps(user_payload, ensure_ascii=False),
+        )
+        sql_text = str(raw.get("sql") or "").strip()
+        params = raw.get("params") if isinstance(raw.get("params"), dict) else {}
+        if not sql_text:
+            raise AppError(
+                code=ErrorCode.SQL_GENERATION_FAILED,
+                message="未能生成有效的只读 SQL 查询语句。",
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            )
+
+        return SQLCandidate(
+            sql=sql_text,
+            params=params,
+            strategy="S1",
+            dialect=context.dialect,  # type: ignore[arg-type]
+            plan_version=plan.plan_version,
+            referenced_metric_ids=[mr.metric_id for mr in plan.metric_refs],
+            referenced_tables=[tbl.physical_name for tbl in context.tables_by_id.values()],
+            referenced_fields=[],
+            confidence=0.8,
+        )

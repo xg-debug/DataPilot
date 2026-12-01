@@ -3,7 +3,6 @@ from __future__ import annotations
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
-from urllib.parse import unquote
 
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -15,10 +14,10 @@ from app.modules.identity.models import AppUser, AuthEmailToken, AuthRefreshSess
 from app.modules.workers.models import BackgroundTask
 
 
-def _extract_token_from_mail(body: str) -> str:
-    match = re.search(r"token=([^\s\"&]+)", body)
-    assert match is not None, f"Could not extract token from mail body: {body}"
-    return unquote(match.group(1))
+def _extract_code_from_mail(body: str) -> str:
+    match = re.search(r"验证码(?:为)?[：:]\s*(\d{6})", body)
+    assert match is not None, f"Could not extract 6-digit code from mail body: {body}"
+    return match.group(1)
 
 
 def _register_and_activate(
@@ -29,10 +28,13 @@ def _register_and_activate(
 ) -> str:
     reg_resp = client.post("/api/v1/auth/register", json={"email": email, "password": password})
     assert reg_resp.status_code == 202
-    token = _extract_token_from_mail(mail_sender.sent[-1].text_body)
-    verify_resp = client.post("/api/v1/auth/verify-email", json={"verification_token": token})
+    code = _extract_code_from_mail(mail_sender.sent[-1].text_body)
+    verify_resp = client.post(
+        "/api/v1/auth/verify-email",
+        json={"email": email, "code": code},
+    )
     assert verify_resp.status_code == 200
-    return token
+    return code
 
 
 def test_register_creates_pending_user_and_hashes_secret(
@@ -59,13 +61,13 @@ def test_register_creates_pending_user_and_hashes_secret(
     assert user.password_hash.startswith("$argon2id$")
 
     assert len(mail_sender.sent) == 1
-    raw_token = _extract_token_from_mail(mail_sender.sent[0].text_body)
+    raw_code = _extract_code_from_mail(mail_sender.sent[0].text_body)
     token_row = db_session.scalar(
         select(AuthEmailToken).where(AuthEmailToken.user_id == user.id)
     )
     assert token_row is not None
     assert token_row.purpose == "VERIFY_EMAIL"
-    assert token_row.token_hash != raw_token
+    assert token_row.token_hash != raw_code
     assert len(token_row.token_hash) == 64
 
 
@@ -97,35 +99,41 @@ def test_verify_email_one_time_expired_and_purpose_isolation_ac42(
         "/api/v1/auth/register",
         json={"email": "bob@example.com", "password": "Password123"},
     )
-    raw_token = _extract_token_from_mail(mail_sender.sent[-1].text_body)
+    raw_code = _extract_code_from_mail(mail_sender.sent[-1].text_body)
 
     # First verification succeeds
-    ok = client.post("/api/v1/auth/verify-email", json={"verification_token": raw_token})
+    ok = client.post(
+        "/api/v1/auth/verify-email",
+        json={"email": "bob@example.com", "code": raw_code},
+    )
     assert ok.status_code == 200
     assert ok.json()["user"]["status"] == "ACTIVE"
 
-    # Reusing the same token must fail
-    reuse = client.post("/api/v1/auth/verify-email", json={"verification_token": raw_token})
+    # Reusing the same code must fail
+    reuse = client.post(
+        "/api/v1/auth/verify-email",
+        json={"email": "bob@example.com", "code": raw_code},
+    )
     assert reuse.status_code == 400
     assert reuse.json()["error"]["code"] == "INVALID_VERIFICATION_TOKEN"
 
-    # RESET_PASSWORD token cannot be used on verify-email
+    # RESET_PASSWORD code cannot be used on verify-email
     forgot = client.post("/api/v1/auth/forgot-password", json={"email": "bob@example.com"})
     assert forgot.status_code == 202
-    reset_token = _extract_token_from_mail(mail_sender.sent[-1].text_body)
+    reset_code = _extract_code_from_mail(mail_sender.sent[-1].text_body)
     wrong_purpose = client.post(
         "/api/v1/auth/verify-email",
-        json={"verification_token": reset_token},
+        json={"email": "bob@example.com", "code": reset_code},
     )
     assert wrong_purpose.status_code == 400
     assert wrong_purpose.json()["error"]["code"] == "INVALID_VERIFICATION_TOKEN"
 
-    # Expired verify token must fail
+    # Expired verify code must fail
     client.post(
         "/api/v1/auth/register",
         json={"email": "expired@example.com", "password": "Password123"},
     )
-    exp_token = _extract_token_from_mail(mail_sender.sent[-1].text_body)
+    exp_code = _extract_code_from_mail(mail_sender.sent[-1].text_body)
     exp_user = db_session.scalar(select(AppUser).where(AppUser.email == "expired@example.com"))
     assert exp_user is not None
     tok_row = db_session.scalar(
@@ -135,7 +143,10 @@ def test_verify_email_one_time_expired_and_purpose_isolation_ac42(
     tok_row.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
     db_session.commit()
 
-    exp_resp = client.post("/api/v1/auth/verify-email", json={"verification_token": exp_token})
+    exp_resp = client.post(
+        "/api/v1/auth/verify-email",
+        json={"email": "expired@example.com", "code": exp_code},
+    )
     assert exp_resp.status_code == 400
     assert exp_resp.json()["error"]["code"] == "INVALID_VERIFICATION_TOKEN"
 
@@ -160,8 +171,11 @@ def test_mail_failure_keeps_pending_and_allows_resend(
     resend = client.post("/api/v1/auth/resend-verification", json={"email": "retry@example.com"})
     assert resend.status_code == 202
     assert len(mail_sender.sent) == 1
-    token = _extract_token_from_mail(mail_sender.sent[-1].text_body)
-    verify = client.post("/api/v1/auth/verify-email", json={"verification_token": token})
+    code = _extract_code_from_mail(mail_sender.sent[-1].text_body)
+    verify = client.post(
+        "/api/v1/auth/verify-email",
+        json={"email": "retry@example.com", "code": code},
+    )
     assert verify.status_code == 200
 
 
@@ -254,7 +268,7 @@ def test_password_reset_revokes_all_refresh_sessions_ac43(
     mail_sender: InMemoryMailSender,
 ) -> None:
     settings = get_settings()
-    verify_token = _register_and_activate(client, mail_sender, "dave@example.com", "OldPass123")
+    verify_code = _register_and_activate(client, mail_sender, "dave@example.com", "OldPass123")
 
     # Open two refresh sessions
     l1 = client.post("/api/v1/auth/login", json={"email": "dave@example.com", "password": "OldPass123"})
@@ -264,10 +278,10 @@ def test_password_reset_revokes_all_refresh_sessions_ac43(
     c2 = l2.cookies.get(settings.refresh_cookie_name)
     assert c1 and c2
 
-    # VERIFY_EMAIL token cannot be used for reset-password
+    # VERIFY_EMAIL code cannot be used for reset-password
     bad_purpose = client.post(
         "/api/v1/auth/reset-password",
-        json={"reset_token": verify_token, "new_password": "NewPass123"},
+        json={"email": "dave@example.com", "code": verify_code, "new_password": "NewPass123"},
     )
     assert bad_purpose.status_code == 400
     assert bad_purpose.json()["error"]["code"] == "INVALID_VERIFICATION_TOKEN"
@@ -275,19 +289,19 @@ def test_password_reset_revokes_all_refresh_sessions_ac43(
     # Request reset password
     forgot = client.post("/api/v1/auth/forgot-password", json={"email": "dave@example.com"})
     assert forgot.status_code == 202
-    reset_token = _extract_token_from_mail(mail_sender.sent[-1].text_body)
+    reset_code = _extract_code_from_mail(mail_sender.sent[-1].text_body)
 
     reset_resp = client.post(
         "/api/v1/auth/reset-password",
-        json={"reset_token": reset_token, "new_password": "NewPass456"},
+        json={"email": "dave@example.com", "code": reset_code, "new_password": "NewPass456"},
     )
     assert reset_resp.status_code == 200
     assert reset_resp.json()["revoked_sessions"] == 2
 
-    # Reusing reset token fails
+    # Reusing reset code fails
     reuse_reset = client.post(
         "/api/v1/auth/reset-password",
-        json={"reset_token": reset_token, "new_password": "AnotherPass789"},
+        json={"email": "dave@example.com", "code": reset_code, "new_password": "AnotherPass789"},
     )
     assert reuse_reset.status_code == 400
 

@@ -10,9 +10,15 @@ class SaveAnalysisRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     name: str = Field(..., min_length=1, max_length=200)
-    description: Optional[str] = None
+    description: Optional[str] = Field(default=None, max_length=2000)
     plan_json: Dict[str, Any]
     query_result_id: str
+
+
+class UpdateAnalysisRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Optional[str] = Field(default=None, min_length=1, max_length=200)
+    description: Optional[str] = Field(default=None, max_length=2000)
 
 
 class RerunAnalysisRequest(BaseModel):

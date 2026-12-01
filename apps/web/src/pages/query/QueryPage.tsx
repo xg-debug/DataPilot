@@ -1,1069 +1,999 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Alert,
+  Badge,
   Button,
   Card,
-  Checkbox,
   Collapse,
-  Descriptions,
-  Divider,
-  Drawer,
   Empty,
   Input,
   List,
   Modal,
   Popconfirm,
+  Progress,
   Radio,
-  Segmented,
   Select,
   Space,
-  Steps,
+  Spin,
   Table,
   Tag,
   Typography,
   message,
 } from 'antd';
 import {
-  BarChartOutlined,
-  CheckCircleOutlined,
-  CloseCircleOutlined,
+  CheckOutlined,
   CopyOutlined,
   DeleteOutlined,
+  DislikeOutlined,
   DownloadOutlined,
-  InfoCircleOutlined,
-  LineChartOutlined,
+  LikeOutlined,
   MessageOutlined,
-  PieChartOutlined,
   PlusOutlined,
   SaveOutlined,
-  SearchOutlined,
   SendOutlined,
   StopOutlined,
-  SwapOutlined,
-  TableOutlined,
 } from '@ant-design/icons';
-import { usePrototypeStore } from '../../store/usePrototypeStore';
-import { EChartView } from '../../components/EChartView';
-import type { ChartKind, QueryResultSnapshot, QueryTurn } from '../../types/domain';
+import { listDatasets } from '../../api/datasets';
+import {
+  cancelQueryTurn,
+  clarifyQuery,
+  createQuerySession,
+  deleteQuerySession,
+  exportQueryResult,
+  getQueryResultRows,
+  getQueryResultSql,
+  getQuerySessionDetail,
+  getTurnPlanVersions,
+  listQuerySessions,
+  streamQuery,
+  type ClarificationOption,
+  type QueryClarificationPayload,
+  type QueryResultPayload,
+  type QuerySessionTurnDto,
+} from '../../api/query';
+import { createSavedAnalysis } from '../../api/analyses';
+import { submitQueryFeedback } from '../../api/feedback';
+import { ApiError, downloadAuthenticatedFile } from '../../api/client';
+import { EChartView, normalizeChartColumns, type ChartKind } from '../../components/EChartView';
 
-const { Text, Title } = Typography;
+const { Text } = Typography;
 
-const SSE_STAGE_LABELS = [
-  '已收到问题',
-  '正在理解你的问题',
-  '正在确认相关数据',
-  '正在准备查询',
-  '正在检查查询范围',
-  '正在查询数据',
-  '正在整理结果',
-];
+interface LocationAskState {
+  sessionId?: string;
+  datasetId?: string;
+  initialQuestion?: string;
+}
 
-function buildMockResult(question: string, datasetSource: 'EXCEL' | 'CSV' | 'MYSQL', versionLabel?: string): QueryResultSnapshot {
-  const isEast = question.includes('华东');
-  const isClarifiedHighValue = question.includes('高价值') || question.includes('1000');
-  const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
-
-  if (isClarifiedHighValue) {
-    return {
-      id: `res_${Date.now()}`,
-      rowCount: 386,
-      previewLimit: 200,
-      hasFullSnapshot: datasetSource !== 'MYSQL',
-      executedAt: now,
-      sourceMode: datasetSource === 'MYSQL' ? 'MYSQL_REQUERY' : 'EXCEL_VERSION',
-      datasetVersionLabel: versionLabel,
-      recommendedChart: 'bar',
-      columns: [
-        { key: 'region', title: '所属大区', type: 'text' },
-        { key: 'hv_users', title: '高价值客户数（临时口径）', type: 'number' },
-      ],
-      rows: [
-        { region: '华东', hv_users: 158 },
-        { region: '华南', hv_users: 104 },
-        { region: '华北', hv_users: 76 },
-        { region: '西南', hv_users: 48 },
-      ],
-      sqlRedacted: `SELECT\n  region AS "所属大区",\n  COUNT(DISTINCT buyer_key) AS "高价值客户数"\nFROM (\n  SELECT region, order_id AS buyer_key, SUM(pay_amount) AS total_amt\n  FROM imported.ds_ops_v2_orders\n  WHERE order_status = :p_status\n    AND paid_at >= :p_start_at\n  GROUP BY region, order_id\n  HAVING SUM(pay_amount) >= :p_threshold\n) t\nGROUP BY region\nORDER BY "高价值客户数" DESC;`,
-      basis: {
-        metrics: ['高价值客户数（临时确认口径：近 30 天累计成功支付 >= 1000 元）'],
-        dimensions: ['所属大区 (region)'],
-        filters: ["order_status = 'PAID'", '累计支付金额 >= 1000'],
-        timeRange: '最近 30 天 (Asia/Shanghai)',
-        tables: ['订单明细 (Orders)'],
-        relations: ['单表查询'],
-        isTemporaryMetric: true,
-      },
-    };
+function makeUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
   }
-
-  return {
-    id: `res_${Date.now()}`,
-    rowCount: isEast ? 312 : 940,
-    previewLimit: 200,
-    hasFullSnapshot: datasetSource !== 'MYSQL',
-    executedAt: now,
-    sourceMode: datasetSource === 'MYSQL' ? 'MYSQL_REQUERY' : 'EXCEL_VERSION',
-    datasetVersionLabel: versionLabel,
-    recommendedChart: 'bar',
-    columns: [
-      { key: 'channel', title: '获客渠道', type: 'text' },
-      { key: 'orders', title: '成功订单量', type: 'number' },
-      { key: 'gmv', title: '实付总额（元）', type: 'number' },
-    ],
-    rows: [
-      { channel: '抖音短视频', orders: isEast ? 1820 : 4910, gmv: isEast ? 462000 : 1190000 },
-      { channel: '微信搜一搜', orders: isEast ? 1340 : 3420, gmv: isEast ? 351000 : 882000 },
-      { channel: '小红书种草', orders: isEast ? 920 : 2310, gmv: isEast ? 264000 : 651000 },
-    ],
-    sqlRedacted: `SELECT\n  channel AS "获客渠道",\n  COUNT(order_id) AS "成功订单量",\n  SUM(pay_amount) AS "实付总额"\nFROM ${datasetSource === 'MYSQL' ? 'dwd_trade_order' : 'imported.ds_ops_v2_orders'}\nWHERE order_status = :p_status${isEast ? "\n  AND region = :p_region" : ''}\nGROUP BY channel\nORDER BY "实付总额" DESC\nLIMIT 200;`,
-    basis: {
-      metrics: ['成功订单量', '成功支付总额'],
-      dimensions: ['获客渠道'],
-      filters: isEast ? ["order_status = 'PAID'", "region = '华东'"] : ["order_status = 'PAID'"],
-      timeRange: '最近 30 天 (Asia/Shanghai)',
-      tables: [datasetSource === 'MYSQL' ? 'dwd_trade_order' : '订单明细 (Orders)'],
-      relations: ['单表查询'],
-    },
-  };
+  return `req_${Date.now()}_${Math.random().toString(16).slice(2)}`;
 }
 
 export function QueryPage() {
   const location = useLocation();
-  const {
-    datasets,
-    sessions,
-    activeSessionId,
-    analyses,
-    setActiveSession,
-    createSession,
-    deleteSession,
-    startTurn,
-    answerClarification,
-    updateTurnProgress,
-    cancelTurn,
-    createExportTask,
-    saveAnalysis,
-    submitFeedback,
-  } = usePrototypeStore();
+  const queryClient = useQueryClient();
+  const navState = (location.state as LocationAskState | null) || null;
 
-  const availableDatasets = datasets.filter((d) => d.status === 'AVAILABLE');
-  const activeSession = sessions.find((s) => s.id === activeSessionId) || sessions[0];
-  const boundDataset = datasets.find((d) => d.id === activeSession?.datasetId);
-
-  const [sessionSearch, setSessionSearch] = useState('');
+  const [activeSessionId, setActiveSessionId] = useState<string | undefined>(navState?.sessionId);
+  const [newDatasetId, setNewDatasetId] = useState<string | undefined>(navState?.datasetId);
   const [questionInput, setQuestionInput] = useState('');
-  const [newSessionOpen, setNewSessionOpen] = useState(false);
-  const [newSessionDatasetId, setNewSessionDatasetId] = useState<string>(availableDatasets[0]?.id || '');
 
-  // Right basis drawer/panel state (collapsed by default per PRD §4.5.1)
-  const [basisTurn, setBasisTurn] = useState<QueryTurn | null>(null);
+  // Streaming state
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [streamStage, setStreamStage] = useState<string>('');
+  const [streamProgress, setStreamProgress] = useState<number>(0);
+  const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
+  const [liveClarification, setLiveClarification] = useState<QueryClarificationPayload | null>(null);
+  const [clarifyCustomInput, setClarifyCustomInput] = useState('');
+  const [streamError, setStreamError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const autoSentKeyRef = useRef<string | null>(null);
 
-  // Per-turn chart/table mode map
-  const [viewModeMap, setViewModeMap] = useState<Record<string, ChartKind>>({});
+  // Per-result view & server pagination state
+  const [chartKinds, setChartKinds] = useState<Record<string, ChartKind | 'table'>>({});
+  const [pagedRowsMap, setPagedRowsMap] = useState<
+    Record<string, { page: number; pageSize: number; rows: Array<Record<string, unknown>> }>
+  >({});
 
-  // Modals: Save Analysis, Export, Feedback, Compare
-  const [saveModalTurn, setSaveModalTurn] = useState<QueryTurn | null>(null);
-  const [saveTitle, setSaveTitle] = useState('');
-  const [saveDesc, setSaveDesc] = useState('');
-
-  const [exportModalTurn, setExportModalTurn] = useState<QueryTurn | null>(null);
-  const [exportFormat, setExportFormat] = useState<'CSV' | 'XLSX'>('CSV');
+  // Export modal
+  const [exportTarget, setExportTarget] = useState<NonNullable<QuerySessionTurnDto['result']> | null>(null);
+  const [exportFormat, setExportFormat] = useState<'CSV' | 'XLSX'>('XLSX');
   const [exportScope, setExportScope] = useState<'FULL_RESULT' | 'CURRENT_VIEW'>('FULL_RESULT');
 
-  const [feedbackModalTurn, setFeedbackModalTurn] = useState<QueryTurn | null>(null);
-  const [fbReason, setFbReason] = useState('指标口径错误');
+  // Save analysis modal
+  const [saveTarget, setSaveTarget] = useState<QuerySessionTurnDto | null>(null);
+  const [saveName, setSaveName] = useState('');
+  const [saveDesc, setSaveDesc] = useState('');
+
+  // Feedback modal
+  const [fbTarget, setFbTarget] = useState<{
+    turnId: string;
+    resultId: string;
+    executionId: string | null;
+    type: 'accurate' | 'inaccurate';
+  } | null>(null);
+  const [fbReason, setFbReason] = useState('指标口径偏差');
   const [fbComment, setFbComment] = useState('');
 
-  const [compareIds, setCompareIds] = useState<string[]>([]);
-  const [compareOpen, setCompareOpen] = useState(false);
+  const datasetsQuery = useQuery({
+    queryKey: ['datasets'],
+    queryFn: () => listDatasets(),
+  });
 
-  // Active SSE timer tracking
-  const timersRef = useRef<Record<string, number>>({});
+  const sessionsQuery = useQuery({
+    queryKey: ['sessions'],
+    queryFn: () => listQuerySessions(),
+  });
 
-  const runSimulatedSse = (sessionId: string, turnId: string, question: string) => {
-    const sess = usePrototypeStore.getState().sessions.find((s) => s.id === sessionId);
-    const ds = usePrototypeStore.getState().datasets.find((d) => d.id === sess?.datasetId);
-    let step = 0;
+  const availableDatasets = useMemo(
+    () => (datasetsQuery.data?.items || []).filter((d) => d.status === 'AVAILABLE'),
+    [datasetsQuery.data]
+  );
 
-    const tick = () => {
-      const latestSess = usePrototypeStore.getState().sessions.find((s) => s.id === sessionId);
-      const latestTurn = latestSess?.turns.find((t) => t.id === turnId);
-      if (!latestTurn || latestTurn.status === 'CANCELLED') {
-        delete timersRef.current[turnId];
+  const sessions = sessionsQuery.data?.items || [];
+
+  useEffect(() => {
+    if (!newDatasetId && availableDatasets.length > 0) {
+      setNewDatasetId(availableDatasets[0].id);
+    }
+  }, [availableDatasets, newDatasetId]);
+
+  useEffect(() => {
+    if (navState?.sessionId) {
+      setActiveSessionId(navState.sessionId);
+    } else if (!activeSessionId && sessions.length > 0) {
+      setActiveSessionId(sessions[0].id);
+    }
+  }, [navState?.sessionId, activeSessionId, sessions]);
+
+  const sessionDetailQuery = useQuery({
+    queryKey: ['session', activeSessionId],
+    queryFn: () => getQuerySessionDetail(activeSessionId!),
+    enabled: Boolean(activeSessionId),
+  });
+
+  const currentSession = sessionDetailQuery.data;
+  const currentDataset = (datasetsQuery.data?.items || []).find(
+    (d) => d.id === currentSession?.dataset_id
+  );
+
+  const createSessionMutation = useMutation({
+    mutationFn: (dsId: string) => createQuerySession(dsId),
+    onSuccess: (sess) => {
+      setActiveSessionId(sess.id);
+      setLiveClarification(null);
+      setStreamError(null);
+      void queryClient.invalidateQueries({ queryKey: ['sessions'] });
+      message.success('已创建新分析会话');
+    },
+    onError: (err) => {
+      message.error(err instanceof ApiError ? err.message : '创建会话失败');
+    },
+  });
+
+  const deleteSessionMutation = useMutation({
+    mutationFn: (sid: string) => deleteQuerySession(sid),
+    onSuccess: (_res, sid) => {
+      message.success('会话已删除，专属结果与执行明细已清理');
+      if (activeSessionId === sid) {
+        setActiveSessionId(undefined);
+      }
+      void queryClient.invalidateQueries({ queryKey: ['sessions'] });
+      void queryClient.invalidateQueries({ queryKey: ['workspace-summary'] });
+    },
+    onError: (err) => {
+      message.error(err instanceof ApiError ? err.message : '删除会话失败');
+    },
+  });
+
+  const handleAsk = useCallback(
+    async (explicitQuestion?: string) => {
+      const q = (explicitQuestion ?? questionInput).trim();
+      if (!q) {
+        message.warning('请输入自然语言分析问题');
+        return;
+      }
+      let targetSessionId = activeSessionId;
+      let targetDatasetId = currentSession?.dataset_id || newDatasetId;
+
+      if (!targetSessionId) {
+        if (!targetDatasetId) {
+          message.warning('请先创建并选择一个可用数据集');
+          return;
+        }
+        try {
+          const created = await createQuerySession(targetDatasetId, q.slice(0, 32));
+          targetSessionId = created.id;
+          targetDatasetId = created.dataset_id;
+          setActiveSessionId(created.id);
+          void queryClient.invalidateQueries({ queryKey: ['sessions'] });
+        } catch (err) {
+          message.error(err instanceof ApiError ? err.message : '无法初始化会话');
+          return;
+        }
+      }
+
+      if (!targetDatasetId) {
+        message.warning('当前会话未绑定有效数据集');
         return;
       }
 
-      if (step < SSE_STAGE_LABELS.length) {
-        updateTurnProgress(sessionId, turnId, {
-          currentStageLabel: SSE_STAGE_LABELS[step],
-        });
-        step += 1;
-        timersRef.current[turnId] = window.setTimeout(tick, 320);
-      } else {
-        delete timersRef.current[turnId];
-        const result = buildMockResult(
-          question,
-          ds?.sourceType || 'EXCEL',
-          ds?.activeVersionLabel
+      if (!explicitQuestion) {
+        setQuestionInput('');
+      }
+      setStreamError(null);
+      setLiveClarification(null);
+      setIsStreaming(true);
+      setStreamStage('正在规划并校验语义范围...');
+      setStreamProgress(15);
+
+      const ctrl = new AbortController();
+      abortRef.current = ctrl;
+
+      const latestPlanVersion =
+        currentSession?.turns
+          ?.map((t) => t.plan_version)
+          .filter((v): v is number => typeof v === 'number')
+          .at(-1) ?? null;
+
+      try {
+        await streamQuery(
+          {
+            session_id: targetSessionId,
+            dataset_id: targetDatasetId,
+            question: q,
+            base_plan_version: latestPlanVersion,
+            client_request_id: makeUuid(),
+          },
+          {
+            onStage: (ev) => {
+              setActiveTurnId(ev.turn_id);
+              setStreamStage(ev.stage);
+              setStreamProgress(ev.progress);
+            },
+            onClarification: (clar) => {
+              setActiveTurnId(clar.turn_id);
+              setLiveClarification(clar);
+              setStreamStage('等待用户澄清');
+              setStreamProgress(45);
+            },
+            onResult: (res: QueryResultPayload) => {
+              setActiveTurnId(res.turn_id);
+              setLiveClarification(null);
+              setStreamStage('查询完成');
+              setStreamProgress(100);
+            },
+            onCancelled: () => {
+              setStreamStage('已取消执行');
+            },
+            onError: (err) => {
+              setStreamError(`[${err.error_code}] ${err.message}`);
+            },
+          },
+          ctrl.signal
         );
-        updateTurnProgress(sessionId, turnId, {
-          status: 'SUCCEEDED',
-          currentStageLabel: '查询完成',
-          result,
-        });
+      } catch (err) {
+        if ((err as Error).name !== 'AbortError') {
+          setStreamError(err instanceof ApiError ? `[${err.code}] ${err.message}` : (err as Error).message);
+        }
+      } finally {
+        setIsStreaming(false);
+        abortRef.current = null;
+        void queryClient.invalidateQueries({ queryKey: ['session', targetSessionId] });
+        void queryClient.invalidateQueries({ queryKey: ['sessions'] });
       }
-    };
-
-    timersRef.current[turnId] = window.setTimeout(tick, 220);
-  };
-
-  // Auto-run if navigated from Workbench quick ask
-  useEffect(() => {
-    const st = location.state as { autoSimulateQuestion?: string; sessionId?: string } | null;
-    if (st?.sessionId && st?.autoSimulateQuestion) {
-      const s = usePrototypeStore.getState().sessions.find((x) => x.id === st.sessionId);
-      const runningTurn = s?.turns.find((t) => t.status === 'RUNNING');
-      if (runningTurn && !timersRef.current[runningTurn.id]) {
-        runSimulatedSse(s!.id, runningTurn.id, st.autoSimulateQuestion);
-      }
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [location.state]);
-
-  useEffect(() => {
-    return () => {
-      Object.values(timersRef.current).forEach((id) => window.clearTimeout(id));
-    };
-  }, []);
-
-  const handleSubmitQuestion = () => {
-    if (!activeSession || !boundDataset) {
-      message.warning('请先新建并选择一个可用数据集的会话');
-      return;
-    }
-    if (boundDataset.status !== 'AVAILABLE') {
-      message.error('当前绑定数据集状态异常或已删除，无法发送查询');
-      return;
-    }
-    const q = questionInput.trim();
-    if (!q) {
-      message.warning('请输入要查询的问题');
-      return;
-    }
-
-    const res = startTurn(activeSession.id, q);
-    if (!res.ok || !res.turn) {
-      // P-03: 保留未发送草稿文本，展示并发拦截提示
-      message.error(res.error || '当前会话有查询正在进行');
-      return;
-    }
-
-    setQuestionInput('');
-    runSimulatedSse(activeSession.id, res.turn.id, q);
-  };
-
-  const handleAnswerClarification = (turn: QueryTurn, answerText: string) => {
-    if (!activeSession) return;
-    const resumed = answerClarification(activeSession.id, turn.id, answerText);
-    if (resumed) {
-      message.info('已基于原轮次续答澄清口径（不计为并发新请求）');
-      runSimulatedSse(activeSession.id, turn.id, `${turn.question} (${answerText})`);
-    }
-  };
-
-  const filteredSessions = sessions.filter(
-    (s) =>
-      !sessionSearch.trim() ||
-      s.title.toLowerCase().includes(sessionSearch.trim().toLowerCase()) ||
-      s.datasetName.toLowerCase().includes(sessionSearch.trim().toLowerCase())
+    },
+    [questionInput, activeSessionId, currentSession, newDatasetId, queryClient]
   );
 
-  const succeededTurns = activeSession?.turns.filter((t) => t.status === 'SUCCEEDED' && t.result) || [];
-  const hasRunningTurn = activeSession?.turns.some((t) => t.status === 'RUNNING') || false;
+  // Trigger initial question from Workbench once
+  useEffect(() => {
+    const initQ = navState?.initialQuestion;
+    const initSess = navState?.sessionId;
+    if (initQ && initSess && currentSession?.id === initSess && currentSession.turns.length === 0) {
+      const guardKey = `${initSess}:${initQ}`;
+      if (autoSentKeyRef.current !== guardKey) {
+        autoSentKeyRef.current = guardKey;
+        void handleAsk(initQ);
+      }
+    }
+  }, [navState?.initialQuestion, navState?.sessionId, currentSession, handleAsk]);
 
-  const duplicateNameWarning =
-    saveTitle.trim().length > 0 && analyses.some((a) => a.title === saveTitle.trim());
+  const handleAnswerClarification = async (
+    clar: QueryClarificationPayload,
+    option?: ClarificationOption
+  ) => {
+    const answerText = option ? option.label : clarifyCustomInput.trim();
+    if (!answerText) {
+      message.warning('请选择澄清选项或输入补充条件');
+      return;
+    }
+    setStreamError(null);
+    setIsStreaming(true);
+    setStreamStage('正在根据澄清条件继续生成并执行...');
+    setStreamProgress(60);
 
-  const comparedTurns = succeededTurns.filter((t) => compareIds.includes(t.id));
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+
+    const basePlanVersion =
+      currentSession?.turns
+        ?.find((t) => t.id === clar.turn_id)
+        ?.plan_version ?? 1;
+
+    try {
+      await clarifyQuery(
+        clar.turn_id,
+        {
+          clarification_id: clar.clarification_id,
+          answer: answerText,
+          selection: option?.payload,
+          base_plan_version: basePlanVersion,
+          idempotency_key: makeUuid(),
+        },
+        {
+          onStage: (ev) => {
+            setStreamStage(ev.stage);
+            setStreamProgress(ev.progress);
+          },
+          onClarification: (nextClar) => {
+            setLiveClarification(nextClar);
+          },
+          onResult: () => {
+            setLiveClarification(null);
+            setClarifyCustomInput('');
+            setStreamProgress(100);
+          },
+          onError: (err) => {
+            setStreamError(`[${err.error_code}] ${err.message}`);
+          },
+        },
+        ctrl.signal
+      );
+    } catch (err) {
+      if ((err as Error).name !== 'AbortError') {
+        setStreamError(err instanceof ApiError ? err.message : (err as Error).message);
+      }
+    } finally {
+      setIsStreaming(false);
+      abortRef.current = null;
+      if (activeSessionId) {
+        void queryClient.invalidateQueries({ queryKey: ['session', activeSessionId] });
+      }
+    }
+  };
+
+  const handleCancelStream = async () => {
+    abortRef.current?.abort();
+    if (activeTurnId) {
+      try {
+        await cancelQueryTurn(activeTurnId);
+      } catch {
+        // ignore if already terminal
+      }
+    }
+    setIsStreaming(false);
+    message.info('已停止当前查询执行');
+  };
+
+  const handleLoadPage = async (resultId: string, page: number, pageSize: number) => {
+    const offset = (page - 1) * pageSize;
+    try {
+      const res = await getQueryResultRows(resultId, offset, pageSize);
+      setPagedRowsMap((prev) => ({
+        ...prev,
+        [resultId]: { page, pageSize, rows: res.rows },
+      }));
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : '加载分页数据失败');
+    }
+  };
+
+  const exportMutation = useMutation({
+    mutationFn: async () => {
+      if (!exportTarget) throw new Error('无效结果');
+      const sourceMode = currentDataset?.source_type === 'MYSQL' ? 'MYSQL_REQUERY' : 'EXCEL_VERSION';
+      return exportQueryResult(exportTarget.result_id, {
+        format: exportFormat,
+        scope: exportScope,
+        source_mode: sourceMode,
+      });
+    },
+    onSuccess: async (job) => {
+      void queryClient.invalidateQueries({ queryKey: ['export-jobs'] });
+      void queryClient.invalidateQueries({ queryKey: ['tasks'] });
+      if (job.requery_notice) {
+        message.info(job.requery_notice);
+      }
+      if (job.download_url) {
+        await downloadAuthenticatedFile(job.download_url, job.filename);
+        message.success(`导出完成：${job.filename} (${job.row_count} 行)`);
+      }
+      setExportTarget(null);
+    },
+    onError: (err) => {
+      message.error(err instanceof ApiError ? err.message : (err as Error).message);
+    },
+  });
+
+  const saveAnalysisMutation = useMutation({
+    mutationFn: async () => {
+      if (!saveTarget?.result || !activeSessionId) {
+        throw new Error('缺少查询结果或会话信息');
+      }
+      if (!saveName.trim()) {
+        throw new Error('请填写分析名称');
+      }
+      let planJson = saveTarget.plan_summary;
+      if (!planJson) {
+        const versions = await getTurnPlanVersions(activeSessionId, saveTarget.id);
+        planJson = versions.items.at(-1)?.plan ?? null;
+      }
+      if (!planJson) {
+        throw new Error('未能获取该轮次的 QueryPlan 结构');
+      }
+      return createSavedAnalysis({
+        name: saveName.trim(),
+        description: saveDesc.trim(),
+        plan_json: planJson,
+        query_result_id: saveTarget.result.result_id,
+      });
+    },
+    onSuccess: (created) => {
+      if (created.duplicate_name_warning) {
+        message.warning('已保存分析（提示：您已有同名分析，系统已按独立 ID 与快照隔离保存）');
+      } else {
+        message.success('已保存至「我的分析」');
+      }
+      setSaveTarget(null);
+      setSaveName('');
+      setSaveDesc('');
+      void queryClient.invalidateQueries({ queryKey: ['analyses'] });
+      void queryClient.invalidateQueries({ queryKey: ['workspace-summary'] });
+    },
+    onError: (err) => {
+      message.error(err instanceof ApiError ? err.message : (err as Error).message);
+    },
+  });
+
+  const feedbackMutation = useMutation({
+    mutationFn: async () => {
+      if (!fbTarget) throw new Error('缺少反馈上下文');
+      let execId = fbTarget.executionId;
+      if (!execId) {
+        const sqlMeta = await getQueryResultSql(fbTarget.resultId);
+        execId = sqlMeta.execution_id;
+      }
+      return submitQueryFeedback(fbTarget.turnId, {
+        execution_id: execId,
+        feedback_type: fbTarget.type,
+        reason_type: fbTarget.type === 'inaccurate' ? fbReason : '结果准确',
+        comment: fbComment.trim(),
+      });
+    },
+    onSuccess: () => {
+      message.success('感谢反馈！已提交至右上角「反馈与错题」闭环队列（不会自动修改正式知识库）');
+      setFbTarget(null);
+      setFbComment('');
+      void queryClient.invalidateQueries({ queryKey: ['feedback'] });
+      void queryClient.invalidateQueries({ queryKey: ['workspace-summary'] });
+    },
+    onError: (err) => {
+      message.error(err instanceof ApiError ? err.message : (err as Error).message);
+    },
+  });
 
   return (
-    <div style={{ display: 'flex', gap: 16, height: 'calc(100vh - 104px)', minHeight: 620 }}>
-      {/* 左栏：会话列表 */}
+    <div style={{ display: 'flex', gap: 16, alignItems: 'flex-start', flexWrap: 'wrap' }}>
+      {/* Left session sidebar */}
       <Card
-        size="small"
-        style={{ width: 270, flexShrink: 0, display: 'flex', flexDirection: 'column' }}
-        styles={{ body: { padding: 12, display: 'flex', flexDirection: 'column', height: '100%' } }}
+        style={{ width: 280, flexShrink: 0 }}
+        title="分析会话"
+        extra={
+          <Button
+            size="small"
+            type="primary"
+            icon={<PlusOutlined />}
+            disabled={!newDatasetId}
+            loading={createSessionMutation.isPending}
+            onClick={() => newDatasetId && createSessionMutation.mutate(newDatasetId)}
+          >
+            新建
+          </Button>
+        }
       >
-        <Button
-          type="primary"
-          block
-          icon={<PlusOutlined />}
-          onClick={() => setNewSessionOpen(true)}
-          style={{ marginBottom: 10 }}
-        >
-          新建问数会话
-        </Button>
-
-        <Input
-          allowClear
-          size="small"
-          prefix={<SearchOutlined />}
-          placeholder="搜索会话或数据集"
-          value={sessionSearch}
-          onChange={(e) => setSessionSearch(e.target.value)}
-          style={{ marginBottom: 10 }}
-        />
-
-        <div style={{ flex: 1, overflowY: 'auto' }}>
+        <Space direction="vertical" style={{ width: '100%' }} size="small">
+          <Select
+            style={{ width: '100%' }}
+            size="small"
+            placeholder="新建会话默认数据集"
+            value={newDatasetId}
+            onChange={setNewDatasetId}
+            options={availableDatasets.map((d) => ({
+              label: `${d.name} (${d.source_type})`,
+              value: d.id,
+            }))}
+          />
           <List
-            dataSource={filteredSessions}
+            loading={sessionsQuery.isLoading}
+            dataSource={sessions}
+            locale={{ emptyText: '暂无历史会话' }}
             renderItem={(sess) => {
-              const isSelected = sess.id === activeSession?.id;
+              const selected = sess.id === activeSessionId;
               return (
-                <div
-                  key={sess.id}
-                  onClick={() => {
-                    setActiveSession(sess.id);
-                    setBasisTurn(null);
-                    setCompareIds([]);
-                  }}
+                <List.Item
                   style={{
-                    padding: '10px 10px',
+                    padding: '8px 10px',
                     borderRadius: 8,
-                    marginBottom: 8,
                     cursor: 'pointer',
-                    background: isSelected ? 'var(--dp-primary-soft)' : '#fff',
-                    border: isSelected ? '1px solid #93C5FD' : '1px solid var(--dp-border)',
+                    background: selected ? '#EFF6FF' : 'transparent',
+                    border: selected ? '1px solid #BFDBFE' : '1px solid transparent',
+                    marginBottom: 4,
                   }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'start' }}>
-                    <Text strong style={{ fontSize: 13 }} ellipsis={{ tooltip: sess.title }}>
-                      {sess.title}
-                    </Text>
+                  onClick={() => {
+                    setActiveSessionId(sess.id);
+                    setLiveClarification(null);
+                    setStreamError(null);
+                  }}
+                  actions={[
                     <Popconfirm
-                      title="删除该会话？"
-                      description="将删除本会话的对话与专属结果，但不会删除已保存到“我的分析”的定义（AC-34）。"
+                      key="del"
+                      title="删除该会话并清理专属导出/结果？"
                       onConfirm={(e) => {
                         e?.stopPropagation();
-                        deleteSession(sess.id);
-                        message.success('会话已删除');
+                        deleteSessionMutation.mutate(sess.id);
                       }}
                     >
                       <Button
-                        type="text"
                         size="small"
+                        type="text"
                         danger
                         icon={<DeleteOutlined />}
                         onClick={(e) => e.stopPropagation()}
                       />
-                    </Popconfirm>
-                  </div>
-                  <Space size={4} style={{ marginTop: 4 }}>
-                    <Tag style={{ fontSize: 11, marginRight: 0 }}>{sess.datasetSourceType}</Tag>
-                    <Text type="secondary" style={{ fontSize: 11 }} ellipsis>
-                      {sess.datasetName}
-                    </Text>
-                  </Space>
-                </div>
+                    </Popconfirm>,
+                  ]}
+                >
+                  <List.Item.Meta
+                    title={
+                      <Text strong ellipsis style={{ maxWidth: 160, display: 'block', fontSize: 13 }}>
+                        {sess.title}
+                      </Text>
+                    }
+                    description={
+                      <Text type="secondary" style={{ fontSize: 11 }}>
+                        {sess.dataset_name || '数据集'}
+                      </Text>
+                    }
+                  />
+                </List.Item>
               );
             }}
           />
-        </div>
-      </Card>
-
-      {/* 中栏：对话区与结果卡片 */}
-      <Card
-        style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}
-        styles={{ body: { padding: 0, display: 'flex', flexDirection: 'column', height: '100%' } }}
-      >
-        {!activeSession ? (
-          <div style={{ margin: 'auto' }}>
-            <Empty description="暂无问数会话，请在左侧新建会话" />
-          </div>
-        ) : (
-          <>
-            {/* 顶部固定上下文条 */}
-            <div
-              style={{
-                padding: '12px 18px',
-                borderBottom: '1px solid var(--dp-border)',
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                flexWrap: 'wrap',
-                gap: 8,
-              }}
-            >
-              <Space wrap>
-                <MessageOutlined style={{ color: 'var(--dp-primary)' }} />
-                <Text strong>{activeSession.title}</Text>
-                <Tag color="blue">
-                  固定绑定数据集：{activeSession.datasetName}
-                  {boundDataset?.activeVersionLabel ? ` (${boundDataset.activeVersionLabel})` : ''}
-                </Tag>
-                <Text type="secondary" style={{ fontSize: 12 }}>
-                  切换数据集须新建会话 (AC-17)
-                </Text>
-              </Space>
-
-              <Space>
-                <Button
-                  size="small"
-                  icon={<SwapOutlined />}
-                  disabled={compareIds.length !== 2}
-                  onClick={() => setCompareOpen(true)}
-                >
-                  对比选中轮次 ({compareIds.length}/2)
-                </Button>
-              </Space>
-            </div>
-
-            {/* 对话消息与每轮独立结果卡片滚动区 */}
-            <div style={{ flex: 1, overflowY: 'auto', padding: 18, background: '#F8FAFC' }}>
-              {activeSession.turns.length === 0 ? (
-                <Card>
-                  <Title level={5} style={{ marginTop: 0 }}>
-                    开始向「{activeSession.datasetName}」提问
-                  </Title>
-                  <Text type="secondary">
-                    点击下方示例问题快速发起自然语言查询，或在底部输入业务问题：
-                  </Text>
-                  <div style={{ marginTop: 12, display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-                    {[
-                      '最近 30 天各渠道的成功订单量和实付总额是多少？',
-                      '只看华东地区',
-                      '最近 30 天高价值客户有多少人？',
-                    ].map((sample) => (
-                      <Tag
-                        key={sample}
-                        color="blue"
-                        style={{ cursor: 'pointer', padding: '4px 10px' }}
-                        onClick={() => setQuestionInput(sample)}
-                      >
-                        {sample}
-                      </Tag>
-                    ))}
-                  </div>
-                </Card>
-              ) : (
-                <Space direction="vertical" size="large" style={{ width: '100%' }}>
-                  {activeSession.turns.map((turn) => {
-                    const currentChart =
-                      viewModeMap[turn.id] || turn.result?.recommendedChart || 'table';
-                    const isCheckedCompare = compareIds.includes(turn.id);
-
-                    return (
-                      <div key={turn.id}>
-                        {/* 用户提问气泡 */}
-                        <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 10 }}>
-                          <div
-                            style={{
-                              background: '#2563EB',
-                              color: '#fff',
-                              padding: '10px 14px',
-                              borderRadius: '12px 12px 2px 12px',
-                              maxWidth: '75%',
-                            }}
-                          >
-                            <div style={{ fontSize: 14 }}>{turn.question}</div>
-                            <div style={{ fontSize: 11, opacity: 0.85, marginTop: 4 }}>
-                              第 {turn.turnIndex} 轮 · Plan v{turn.planVersion}
-                              {turn.patchBadge ? ` · ${turn.patchBadge}` : ''}
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* 系统执行状态 / 澄清 / 结果卡片 */}
-                        {turn.status === 'RUNNING' && (
-                          <Card size="small" style={{ borderColor: '#BFDBFE', background: '#EFF6FF' }}>
-                            <Space direction="vertical" style={{ width: '100%' }}>
-                              <div
-                                style={{
-                                  display: 'flex',
-                                  justifyContent: 'space-between',
-                                  alignItems: 'center',
-                                }}
-                              >
-                                <Text strong style={{ color: '#1D4ED8' }}>
-                                  实时进度 (SSE)：{turn.currentStageLabel}
-                                </Text>
-                                <Button
-                                  size="small"
-                                  danger
-                                  icon={<StopOutlined />}
-                                  onClick={() => {
-                                    if (timersRef.current[turn.id]) {
-                                      window.clearTimeout(timersRef.current[turn.id]);
-                                      delete timersRef.current[turn.id];
-                                    }
-                                    cancelTurn(activeSession.id, turn.id);
-                                    message.info('已取消本轮查询（AC-21：不显示部分结果为成功）');
-                                  }}
-                                >
-                                  取消查询
-                                </Button>
-                              </div>
-                              <Steps
-                                size="small"
-                                current={Math.max(
-                                  0,
-                                  SSE_STAGE_LABELS.indexOf(turn.currentStageLabel || '')
-                                )}
-                                items={SSE_STAGE_LABELS.map((lbl) => ({ title: lbl }))}
-                              />
-                            </Space>
-                          </Card>
-                        )}
-
-                        {turn.status === 'CANCELLED' && (
-                          <Alert
-                            type="warning"
-                            showIcon
-                            icon={<CloseCircleOutlined />}
-                            message="本轮查询已取消"
-                            description="已释放同会话执行锁，您可以修改问题后重新发送。"
-                          />
-                        )}
-
-                        {turn.status === 'WAITING_CLARIFICATION' && turn.clarification && (
-                          <Card
-                            size="small"
-                            style={{ borderColor: '#FCD34D', background: '#FFFBEB' }}
-                            title="需要确认业务口径后继续查询"
-                          >
-                            <Space direction="vertical" style={{ width: '100%' }} size="small">
-                              <Text>{turn.clarification.questionText}</Text>
-                              <Space wrap>
-                                {turn.clarification.options.map((opt) => (
-                                  <Button
-                                    key={opt}
-                                    type="primary"
-                                    ghost
-                                    size="small"
-                                    onClick={() => handleAnswerClarification(turn, opt)}
-                                  >
-                                    按此口径继续：{opt}
-                                  </Button>
-                                ))}
-                              </Space>
-                            </Space>
-                          </Card>
-                        )}
-
-                        {turn.status === 'SUCCEEDED' && turn.result && (
-                          <Card
-                            size="small"
-                            style={{ borderRadius: 12 }}
-                            title={
-                              <Space wrap>
-                                <CheckCircleOutlined style={{ color: '#10B981' }} />
-                                <Text strong>查询完成</Text>
-                                <Tag color="blue">
-                                  共 {turn.result.rowCount.toLocaleString()} 行 · 首屏展示最多{' '}
-                                  {turn.result.previewLimit} 行
-                                </Tag>
-                                <Tag>
-                                  {turn.result.sourceMode === 'MYSQL_REQUERY'
-                                    ? `MySQL 实时查询 @ ${turn.result.executedAt}`
-                                    : `Excel 版本 ${turn.result.datasetVersionLabel || 'v1'} @ ${
-                                        turn.result.executedAt
-                                      }`}
-                                </Tag>
-                                {turn.result.basis.isTemporaryMetric && (
-                                  <Tag color="gold">含本次临时确认口径</Tag>
-                                )}
-                              </Space>
-                            }
-                            extra={
-                              <Space>
-                                <Checkbox
-                                  checked={isCheckedCompare}
-                                  onChange={(e) => {
-                                    if (e.target.checked) {
-                                      if (compareIds.length >= 2) {
-                                        message.warning('最多选择 2 轮结果进行对比');
-                                        return;
-                                      }
-                                      setCompareIds([...compareIds, turn.id]);
-                                    } else {
-                                      setCompareIds(compareIds.filter((x) => x !== turn.id));
-                                    }
-                                  }}
-                                >
-                                  对比
-                                </Checkbox>
-                                <Segmented
-                                  size="small"
-                                  value={currentChart}
-                                  onChange={(v) =>
-                                    setViewModeMap((prev) => ({
-                                      ...prev,
-                                      [turn.id]: v as ChartKind,
-                                    }))
-                                  }
-                                  options={[
-                                    { value: 'bar', icon: <BarChartOutlined />, label: '柱状' },
-                                    { value: 'line', icon: <LineChartOutlined />, label: '折线' },
-                                    { value: 'pie', icon: <PieChartOutlined />, label: '饼图' },
-                                    { value: 'table', icon: <TableOutlined />, label: '表格' },
-                                  ]}
-                                />
-                              </Space>
-                            }
-                          >
-                            {currentChart === 'table' ? (
-                              <Table
-                                size="small"
-                                rowKey={(_, idx) => String(idx)}
-                                dataSource={turn.result.rows}
-                                pagination={false}
-                                columns={turn.result.columns.map((c) => ({
-                                  title: c.title,
-                                  dataIndex: c.key,
-                                  render: (val) =>
-                                    typeof val === 'number' ? val.toLocaleString() : val,
-                                }))}
-                              />
-                            ) : (
-                              <EChartView result={turn.result} chartKind={currentChart} height={260} />
-                            )}
-
-                            {/* P-04: 默认折叠只读 SQL，绝不提供编辑或直接执行 */}
-                            <Collapse
-                              size="small"
-                              style={{ marginTop: 12 }}
-                              items={[
-                                {
-                                  key: 'sql',
-                                  label: '查看生成 SQL（只读 · V1 仅支持查看与复制）',
-                                  extra: (
-                                    <Button
-                                      size="small"
-                                      type="link"
-                                      icon={<CopyOutlined />}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        navigator.clipboard?.writeText(turn.result!.sqlRedacted);
-                                        message.success('只读 SQL 已复制');
-                                      }}
-                                    >
-                                      复制 SQL
-                                    </Button>
-                                  ),
-                                  children: (
-                                    <pre className="dp-sql-box">{turn.result.sqlRedacted}</pre>
-                                  ),
-                                },
-                              ]}
-                            />
-
-                            {/* 结果操作区 */}
-                            <div
-                              style={{
-                                marginTop: 12,
-                                display: 'flex',
-                                justifyContent: 'space-between',
-                                flexWrap: 'wrap',
-                                gap: 8,
-                              }}
-                            >
-                              <Space>
-                                <Button
-                                  size="small"
-                                  icon={<InfoCircleOutlined />}
-                                  onClick={() => setBasisTurn(turn)}
-                                >
-                                  分析依据
-                                </Button>
-                                <Button
-                                  size="small"
-                                  icon={<SaveOutlined />}
-                                  onClick={() => {
-                                    setSaveModalTurn(turn);
-                                    setSaveTitle(turn.question.slice(0, 24));
-                                    setSaveDesc('');
-                                  }}
-                                >
-                                  保存分析
-                                </Button>
-                                <Button
-                                  size="small"
-                                  icon={<DownloadOutlined />}
-                                  onClick={() => {
-                                    setExportModalTurn(turn);
-                                    setExportFormat('CSV');
-                                    setExportScope('FULL_RESULT');
-                                  }}
-                                >
-                                  导出数据
-                                </Button>
-                              </Space>
-
-                              <Space>
-                                <Button
-                                  size="small"
-                                  onClick={() => {
-                                    if (!boundDataset) return;
-                                    submitFeedback({
-                                      datasetId: boundDataset.id,
-                                      datasetName: boundDataset.name,
-                                      sessionId: activeSession.id,
-                                      turnId: turn.id,
-                                      planVersion: turn.planVersion,
-                                      question: turn.question,
-                                      feedbackType: 'accurate',
-                                      reasonType: '结果准确',
-                                      comment: '用户点赞反馈（注意：点赞不自动晋升为精选 SQL）',
-                                    });
-                                    message.success('感谢反馈！已记录评价（不自动晋升为精选示例）');
-                                  }}
-                                >
-                                  结果准确
-                                </Button>
-                                <Button
-                                  size="small"
-                                  onClick={() => {
-                                    setFeedbackModalTurn(turn);
-                                    setFbReason('指标口径错误');
-                                    setFbComment('');
-                                  }}
-                                >
-                                  不准确 / 纠错
-                                </Button>
-                              </Space>
-                            </div>
-                          </Card>
-                        )}
-                      </div>
-                    );
-                  })}
-                </Space>
-              )}
-            </div>
-
-            {/* 底部问数输入区 */}
-            <div style={{ padding: 14, borderTop: '1px solid var(--dp-border)', background: '#fff' }}>
-              {hasRunningTurn && (
-                <Alert
-                  type="info"
-                  showIcon
-                  style={{ marginBottom: 8 }}
-                  message="当前会话已有查询正在运行（P-03 同会话执行互斥）：若再次提交新问数将被服务端拒绝并保留您的输入草稿。"
-                />
-              )}
-              <Space.Compact style={{ width: '100%' }}>
-                <Input
-                  value={questionInput}
-                  onChange={(e) => setQuestionInput(e.target.value)}
-                  onPressEnter={handleSubmitQuestion}
-                  placeholder={`针对「${activeSession.datasetName}」继续提问或追问（如：只看华东 / 改成按周统计）`}
-                />
-                <Button type="primary" icon={<SendOutlined />} onClick={handleSubmitQuestion}>
-                  发送
-                </Button>
-              </Space.Compact>
-            </div>
-          </>
-        )}
-      </Card>
-
-      {/* 右栏：分析依据侧栏（默认收起，按需展开 per PRD §4.5.1） */}
-      {basisTurn && basisTurn.result && (
-        <Card
-          size="small"
-          style={{ width: 320, flexShrink: 0, overflowY: 'auto' }}
-          title="分析依据"
-          extra={
-            <Button type="text" size="small" onClick={() => setBasisTurn(null)}>
-              收起
-            </Button>
-          }
-        >
-          <Space direction="vertical" size="small" style={{ width: '100%' }}>
-            <Descriptions column={1} size="small" bordered>
-              <Descriptions.Item label="数据集">
-                {activeSession?.datasetName} ({activeSession?.datasetSourceType})
-              </Descriptions.Item>
-              <Descriptions.Item label="统计时间范围">
-                {basisTurn.result.basis.timeRange}
-              </Descriptions.Item>
-              <Descriptions.Item label="使用指标">
-                {basisTurn.result.basis.metrics.join('、')}
-              </Descriptions.Item>
-              <Descriptions.Item label="分析维度">
-                {basisTurn.result.basis.dimensions.join('、') || '无'}
-              </Descriptions.Item>
-              <Descriptions.Item label="过滤条件">
-                {basisTurn.result.basis.filters.join(' 且 ') || '无'}
-              </Descriptions.Item>
-              <Descriptions.Item label="使用表/关系">
-                {basisTurn.result.basis.tables.join('、')}（
-                {basisTurn.result.basis.relations.join('；')}）
-              </Descriptions.Item>
-              <Descriptions.Item label="数据版本与时间">
-                {basisTurn.result.sourceMode === 'MYSQL_REQUERY'
-                  ? `MySQL 只读查询 @ ${basisTurn.result.executedAt}`
-                  : `Excel 物理版本 ${basisTurn.result.datasetVersionLabel || 'v1'} @ ${
-                      basisTurn.result.executedAt
-                    }`}
-              </Descriptions.Item>
-            </Descriptions>
-
-            <Divider style={{ margin: '8px 0' }} />
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <Text strong style={{ fontSize: 12 }}>
-                生成 SQL（只读）
-              </Text>
-              <Button
-                size="small"
-                type="link"
-                icon={<CopyOutlined />}
-                onClick={() => {
-                  navigator.clipboard?.writeText(basisTurn.result!.sqlRedacted);
-                  message.success('SQL 已复制');
-                }}
-              >
-                复制
-              </Button>
-            </div>
-            <pre className="dp-sql-box">{basisTurn.result.sqlRedacted}</pre>
-          </Space>
-        </Card>
-      )}
-
-      {/* 新建会话弹窗 */}
-      <Modal
-        title="新建问数会话（固定绑定单数据集）"
-        open={newSessionOpen}
-        onOk={() => {
-          const created = createSession(newSessionDatasetId);
-          if (created) {
-            message.success(`已创建会话并绑定「${created.datasetName}」`);
-            setNewSessionOpen(false);
-          }
-        }}
-        onCancel={() => setNewSessionOpen(false)}
-        okText="创建并进入会话"
-      >
-        <Space direction="vertical" style={{ width: '100%' }}>
-          <Text type="secondary">
-            依据 PRD §4.5.2，一个会话固定绑定一个数据集；切换数据集须新建会话，防止跨数据集字段误继承。
-          </Text>
-          <Select
-            style={{ width: '100%' }}
-            value={newSessionDatasetId}
-            onChange={setNewSessionDatasetId}
-            options={availableDatasets.map((d) => ({
-              value: d.id,
-              label: `${d.name} (${d.sourceType})`,
-            }))}
-          />
         </Space>
-      </Modal>
+      </Card>
 
-      {/* 保存分析弹窗 (P-07 同名提醒不覆盖) */}
-      <Modal
-        title="保存为我的分析（P-07 独立 ID 保存）"
-        open={Boolean(saveModalTurn)}
-        onOk={() => {
-          if (!saveModalTurn || !boundDataset) return;
-          if (!saveTitle.trim()) {
-            message.warning('请输入分析名称');
-            return;
+      {/* Main Q&A stream panel */}
+      <div style={{ flex: 1, minWidth: 340 }}>
+        <Card
+          title={
+            <Space>
+              <MessageOutlined />
+              <span>{currentSession?.title || 'AI 智能问数工作区'}</span>
+              {currentDataset && <Tag color="blue">{currentDataset.name}</Tag>}
+            </Space>
           }
-          const { hadDuplicateName } = saveAnalysis({
-            title: saveTitle,
-            description: saveDesc,
-            dataset: boundDataset,
-            turn: saveModalTurn,
-          });
-          message.success(
-            hadDuplicateName
-              ? '已创建独立新分析（同名记录未覆盖旧分析）'
-              : '分析定义与最近成功快照已保存'
-          );
-          setSaveModalTurn(null);
-        }}
-        onCancel={() => setSaveModalTurn(null)}
-        okText="保存分析"
-      >
-        <Space direction="vertical" style={{ width: '100%' }}>
-          {duplicateNameWarning && (
+          style={{ marginBottom: 16 }}
+        >
+          <Space.Compact style={{ width: '100%' }}>
+            <Input
+              size="large"
+              placeholder="输入业务分析问题（支持趋势、聚合、对比、追问筛选）"
+              value={questionInput}
+              disabled={isStreaming}
+              onChange={(e) => setQuestionInput(e.target.value)}
+              onPressEnter={() => void handleAsk()}
+            />
+            {isStreaming ? (
+              <Button size="large" danger icon={<StopOutlined />} onClick={() => void handleCancelStream()}>
+                停止
+              </Button>
+            ) : (
+              <Button
+                size="large"
+                type="primary"
+                icon={<SendOutlined />}
+                onClick={() => void handleAsk()}
+              >
+                提问
+              </Button>
+            )}
+          </Space.Compact>
+
+          {isStreaming && (
+            <div style={{ marginTop: 12 }}>
+              <Progress percent={streamProgress} status="active" size="small" />
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                {streamStage}
+              </Text>
+            </div>
+          )}
+
+          {streamError && (
+            <Alert type="error" showIcon style={{ marginTop: 12 }} message={streamError} />
+          )}
+
+          {liveClarification && (
             <Alert
               type="warning"
               showIcon
-              message="已有同名分析（AC-53）"
-              description="当前已存在相同名称的分析，继续保存将生成独立 ID 与快照，不会覆盖旧分析。"
-            />
-          )}
-          <div>
-            <div style={{ marginBottom: 4 }}>分析名称</div>
-            <Input value={saveTitle} onChange={(e) => setSaveTitle(e.target.value)} />
-          </div>
-          <div>
-            <div style={{ marginBottom: 4 }}>业务说明（可选）</div>
-            <Input.TextArea
-              rows={2}
-              value={saveDesc}
-              onChange={(e) => setSaveDesc(e.target.value)}
-            />
-          </div>
-        </Space>
-      </Modal>
-
-      {/* 导出数据弹窗 (P-05 完整溯源) */}
-      <Modal
-        title="导出查询结果（P-05 完整溯源）"
-        open={Boolean(exportModalTurn)}
-        onOk={() => {
-          if (!exportModalTurn?.result || !boundDataset) return;
-          const r = exportModalTurn.result;
-          const rowCnt = exportScope === 'FULL_RESULT' ? r.rowCount : r.rows.length;
-          const sourceLabel =
-            r.sourceMode === 'MYSQL_REQUERY'
-              ? `MySQL 重新查询导出 @ ${r.executedAt}（可能与先前预览存在差异）`
-              : `Excel 物理版本 ${r.datasetVersionLabel || 'v1'}`;
-          createExportTask({
-            datasetName: boundDataset.name,
-            format: exportFormat,
-            scope: exportScope,
-            sourceLabel,
-            rowCount: rowCnt,
-          });
-          message.success('导出后台任务已提交，请在右上角“后台任务”中心查看并下载');
-          setExportModalTurn(null);
-        }}
-        onCancel={() => setExportModalTurn(null)}
-        okText="创建导出任务"
-      >
-        {exportModalTurn?.result && (
-          <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-            <div>
-              <div style={{ marginBottom: 6, fontWeight: 600 }}>1. 导出格式</div>
-              <Radio.Group value={exportFormat} onChange={(e) => setExportFormat(e.target.value)}>
-                <Radio value="CSV">CSV（含 UTF-8 BOM 与公式注入防护）</Radio>
-                <Radio value="XLSX">XLSX（标准 Excel 工作簿）</Radio>
-              </Radio.Group>
-            </div>
-            <div>
-              <div style={{ marginBottom: 6, fontWeight: 600 }}>2. 导出数据范围</div>
-              <Radio.Group value={exportScope} onChange={(e) => setExportScope(e.target.value)}>
-                <Radio value="FULL_RESULT">
-                  完整查询结果（默认 · 共 {exportModalTurn.result.rowCount.toLocaleString()} 行，不受首屏 200 行分页截断）
-                </Radio>
-                <Radio value="CURRENT_VIEW">
-                  仅当前展示数据（仅含当前页 {exportModalTurn.result.rows.length} 行）
-                </Radio>
-              </Radio.Group>
-            </div>
-            <Alert
-              type="info"
-              showIcon
-              message="数据来源与时间溯源（P-05）"
+              style={{ marginTop: 12 }}
+              message={`需要澄清：${liveClarification.question}`}
               description={
-                exportModalTurn.result.sourceMode === 'MYSQL_REQUERY'
-                  ? '当前为 MySQL 源库且未保存全量历史快照：完整导出将在权限范围内【重新查询导出】并标注实际执行时间，不冒充旧预览一致。'
-                  : `当前绑定 Excel 物理版本 ${
-                      exportModalTurn.result.datasetVersionLabel || 'v1'
-                    }，导出将严格基于启动查询时的对应版本。`
+                <Space direction="vertical" style={{ width: '100%' }}>
+                  <Space wrap>
+                    {liveClarification.options.map((opt) => (
+                      <Button
+                        key={opt.value}
+                        size="small"
+                        type="primary"
+                        ghost
+                        loading={isStreaming}
+                        onClick={() => void handleAnswerClarification(liveClarification, opt)}
+                      >
+                        {opt.label}
+                      </Button>
+                    ))}
+                  </Space>
+                  <Space.Compact style={{ width: '100%', maxWidth: 420 }}>
+                    <Input
+                      size="small"
+                      placeholder="或输入自定义澄清说明..."
+                      value={clarifyCustomInput}
+                      onChange={(e) => setClarifyCustomInput(e.target.value)}
+                    />
+                    <Button
+                      size="small"
+                      type="primary"
+                      onClick={() => void handleAnswerClarification(liveClarification)}
+                    >
+                      提交澄清
+                    </Button>
+                  </Space.Compact>
+                </Space>
               }
             />
+          )}
+        </Card>
+
+        {sessionDetailQuery.isLoading ? (
+          <div style={{ textAlign: 'center', padding: 40 }}>
+            <Spin tip="正在加载会话历史..." />
+          </div>
+        ) : !currentSession || currentSession.turns.length === 0 ? (
+          <Card>
+            <Empty description="在上方输入分析问题即可开始对话式查数与归因分析" />
+          </Card>
+        ) : (
+          <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+            {currentSession.turns.map((turn) => {
+              const res = turn.result;
+              const pageState = res ? pagedRowsMap[res.result_id] : undefined;
+              const rowsToRender = pageState?.rows ?? res?.preview_rows ?? [];
+              const activeChartMode = res
+                ? chartKinds[res.result_id] ||
+                  ((res.chart_recommendation?.chart_type as ChartKind) || 'bar')
+                : 'bar';
+
+              return (
+                <Card
+                  key={turn.id}
+                  title={
+                    <Space wrap>
+                      <Badge status={turn.status === 'SUCCEEDED' ? 'success' : 'processing'} />
+                      <Text strong>{turn.question}</Text>
+                      {turn.plan_version && <Tag color="blue">Plan v{turn.plan_version}</Tag>}
+                      {turn.is_temporary_metric && <Tag color="orange">临时口径</Tag>}
+                      <Tag>{turn.status}</Tag>
+                    </Space>
+                  }
+                >
+                  {turn.clarification && turn.clarification.status === 'PENDING' && !liveClarification && (
+                    <Alert
+                      type="warning"
+                      showIcon
+                      style={{ marginBottom: 12 }}
+                      message={`待澄清：${turn.clarification.question_text}`}
+                      description={
+                        <Space wrap>
+                          {(turn.clarification.options || []).map((opt) => (
+                            <Button
+                              key={opt.value}
+                              size="small"
+                              onClick={() =>
+                                void handleAnswerClarification(
+                                  {
+                                    turn_id: turn.id,
+                                    attempt_id: '',
+                                    clarification_id: turn.clarification!.id,
+                                    clarification_type: turn.clarification!.clarification_type,
+                                    question: turn.clarification!.question_text,
+                                    options: turn.clarification!.options,
+                                    status: turn.clarification!.status,
+                                  },
+                                  opt
+                                )
+                              }
+                            >
+                              {opt.label}
+                            </Button>
+                          ))}
+                        </Space>
+                      }
+                    />
+                  )}
+
+                  {res ? (
+                    <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                        <Space wrap>
+                          <Tag color="green">共 {res.row_count} 行</Tag>
+                          {typeof res.duration_ms === 'number' && (
+                            <Tag>{res.duration_ms} ms</Tag>
+                          )}
+                          <Radio.Group
+                            size="small"
+                            value={activeChartMode}
+                            onChange={(e) =>
+                              setChartKinds((prev) => ({
+                                ...prev,
+                                [res.result_id]: e.target.value,
+                              }))
+                            }
+                          >
+                            <Radio.Button value="bar">柱状图</Radio.Button>
+                            <Radio.Button value="line">折线图</Radio.Button>
+                            <Radio.Button value="pie">饼图</Radio.Button>
+                            <Radio.Button value="table">仅表格</Radio.Button>
+                          </Radio.Group>
+                        </Space>
+
+                        <Space wrap>
+                          <Button
+                            size="small"
+                            icon={<DownloadOutlined />}
+                            onClick={() => setExportTarget(res)}
+                          >
+                            导出 CSV / XLSX
+                          </Button>
+                          <Button
+                            size="small"
+                            icon={<SaveOutlined />}
+                            onClick={() => {
+                              setSaveTarget(turn);
+                              setSaveName(turn.question.slice(0, 32));
+                              setSaveDesc('');
+                            }}
+                          >
+                            保存为分析
+                          </Button>
+                          <Button
+                            size="small"
+                            icon={<LikeOutlined />}
+                            onClick={() =>
+                              setFbTarget({
+                                turnId: turn.id,
+                                resultId: res.result_id,
+                                executionId: res.execution_id,
+                                type: 'accurate',
+                              })
+                            }
+                          >
+                            准确
+                          </Button>
+                          <Button
+                            size="small"
+                            danger
+                            icon={<DislikeOutlined />}
+                            onClick={() =>
+                              setFbTarget({
+                                turnId: turn.id,
+                                resultId: res.result_id,
+                                executionId: res.execution_id,
+                                type: 'inaccurate',
+                              })
+                            }
+                          >
+                            纠错
+                          </Button>
+                        </Space>
+                      </div>
+
+                      {res.row_count === 0 ? (
+                        <Empty description="查询成功，但当前筛选条件下命中 0 行数据" />
+                      ) : (
+                        <>
+                          {activeChartMode !== 'table' && (
+                            <EChartView
+                              columns={normalizeChartColumns(res.schema)}
+                              rows={rowsToRender}
+                              chartKind={activeChartMode}
+                            />
+                          )}
+
+                          <Table
+                            size="small"
+                            rowKey={(_, idx) => String(idx)}
+                            dataSource={rowsToRender}
+                            scroll={{ x: true }}
+                            pagination={{
+                              current: pageState?.page ?? 1,
+                              pageSize: pageState?.pageSize ?? 20,
+                              total: res.row_count,
+                              showSizeChanger: true,
+                              onChange: (p, ps) => void handleLoadPage(res.result_id, p, ps),
+                            }}
+                            columns={res.schema.map((col) => ({
+                              title: col.label || col.name,
+                              dataIndex: col.name,
+                              key: col.name,
+                            }))}
+                          />
+                        </>
+                      )}
+
+                      {res.sql_redacted && (
+                        <Collapse
+                          size="small"
+                          items={[
+                            {
+                              key: 'sql',
+                              label: '查看只读执行 SQL（已脱敏，不支持编辑直连执行）',
+                              extra: (
+                                <Button
+                                  size="small"
+                                  type="text"
+                                  icon={<CopyOutlined />}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void navigator.clipboard.writeText(res.sql_redacted);
+                                    message.success('已复制脱敏 SQL');
+                                  }}
+                                >
+                                  复制
+                                </Button>
+                              ),
+                              children: (
+                                <pre
+                                  style={{
+                                    margin: 0,
+                                    padding: 10,
+                                    background: '#F8FAFC',
+                                    borderRadius: 6,
+                                    fontSize: 12,
+                                    overflowX: 'auto',
+                                  }}
+                                >
+                                  {res.sql_redacted}
+                                </pre>
+                              ),
+                            },
+                          ]}
+                        />
+                      )}
+                    </Space>
+                  ) : (
+                    turn.status !== 'WAITING_CLARIFICATION' && (
+                      <Text type="secondary">该轮次暂无结果展示（状态：{turn.status}）</Text>
+                    )
+                  )}
+                </Card>
+              );
+            })}
           </Space>
         )}
-      </Modal>
+      </div>
 
-      {/* 提交反馈弹窗 (P-06) */}
+      {/* Export Modal */}
       <Modal
-        title="提交查询结果反馈（关联当前轮次与 QueryPlan）"
-        open={Boolean(feedbackModalTurn)}
-        onOk={() => {
-          if (!feedbackModalTurn || !boundDataset) return;
-          submitFeedback({
-            datasetId: boundDataset.id,
-            datasetName: boundDataset.name,
-            sessionId: activeSession!.id,
-            turnId: feedbackModalTurn.id,
-            planVersion: feedbackModalTurn.planVersion,
-            question: feedbackModalTurn.question,
-            feedbackType: 'inaccurate',
-            reasonType: fbReason,
-            comment: fbComment,
-          });
-          message.success('反馈已提交（状态：待处理），可在顶部“反馈与错题”中心追踪');
-          setFeedbackModalTurn(null);
-        }}
-        onCancel={() => setFeedbackModalTurn(null)}
-        okText="提交反馈"
+        title="导出数据结果"
+        open={Boolean(exportTarget)}
+        confirmLoading={exportMutation.isPending}
+        onOk={() => exportMutation.mutate()}
+        onCancel={() => setExportTarget(null)}
+        okText="生成并下载"
+        cancelText="取消"
       >
-        <Space direction="vertical" style={{ width: '100%' }}>
-          <Text type="secondary">
-            关联轮次：第 {feedbackModalTurn?.turnIndex} 轮 · QueryPlan v{feedbackModalTurn?.planVersion}
-          </Text>
-          <Select
-            style={{ width: '100%' }}
-            value={fbReason}
-            onChange={setFbReason}
-            options={[
-              { label: '指标口径错误', value: '指标口径错误' },
-              { label: '时间范围错误', value: '时间范围错误' },
-              { label: '过滤条件错误', value: '过滤条件错误' },
-              { label: '维度/排序错误', value: '维度/排序错误' },
-              { label: '表关联错误', value: '表关联错误' },
-              { label: '结果与预期不符', value: '结果与预期不符' },
-            ]}
-          />
-          <Input.TextArea
-            rows={3}
-            value={fbComment}
-            onChange={(e) => setFbComment(e.target.value)}
-            placeholder="请描述哪里与业务预期不符，帮助后续核查与修正"
+        <Space direction="vertical" style={{ width: '100%' }} size="middle">
+          <div>
+            <Text strong>导出格式：</Text>
+            <Radio.Group value={exportFormat} onChange={(e) => setExportFormat(e.target.value)}>
+              <Radio value="XLSX">Excel (.xlsx)</Radio>
+              <Radio value="CSV">CSV (UTF-8 BOM)</Radio>
+            </Radio.Group>
+          </div>
+          <div>
+            <Text strong>导出范围：</Text>
+            <Radio.Group value={exportScope} onChange={(e) => setExportScope(e.target.value)}>
+              <Radio value="FULL_RESULT">完整结果（不受前端分页截断）</Radio>
+              <Radio value="CURRENT_VIEW">当前展示预览页</Radio>
+            </Radio.Group>
+          </div>
+          <Alert
+            type="info"
+            showIcon
+            message={`导出方式：${
+              currentDataset?.source_type === 'MYSQL'
+                ? '只读重查当前授权表并记录执行时间戳'
+                : '绑定当前数据集物理版本快照'
+            }`}
           />
         </Space>
       </Modal>
 
-      {/* 多轮结果比较抽屉 (PRD §4.7.5) */}
-      <Drawer
-        title="多轮结果口径与数据并列比较"
-        width={760}
-        open={compareOpen}
-        onClose={() => setCompareOpen(false)}
+      {/* Save as Analysis Modal */}
+      <Modal
+        title="保存为「我的分析」"
+        open={Boolean(saveTarget)}
+        confirmLoading={saveAnalysisMutation.isPending}
+        onOk={() => saveAnalysisMutation.mutate()}
+        onCancel={() => setSaveTarget(null)}
+        okText="确认保存"
+        cancelText="取消"
       >
-        {comparedTurns.length === 2 && (
-          <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-            <Alert
-              type="info"
-              showIcon
-              message="口径对比检查"
-              description="请核对两轮查询的指标、过滤条件与时间范围差异；仅同数据集轮次支持并列对比。"
+        <Space direction="vertical" style={{ width: '100%' }} size="middle">
+          <Input
+            addonBefore="分析名称"
+            placeholder="允许同名分析（系统将独立分配 ID 与快照并提醒）"
+            value={saveName}
+            onChange={(e) => setSaveName(e.target.value)}
+          />
+          <Input.TextArea
+            rows={2}
+            placeholder="可选分析说明..."
+            value={saveDesc}
+            onChange={(e) => setSaveDesc(e.target.value)}
+          />
+        </Space>
+      </Modal>
+
+      {/* Feedback Modal */}
+      <Modal
+        title={fbTarget?.type === 'accurate' ? '标记结果准确' : '提交查询纠错反馈'}
+        open={Boolean(fbTarget)}
+        confirmLoading={feedbackMutation.isPending}
+        onOk={() => feedbackMutation.mutate()}
+        onCancel={() => setFbTarget(null)}
+        okText="提交反馈"
+        okButtonProps={{ icon: <CheckOutlined /> }}
+        cancelText="取消"
+      >
+        <Space direction="vertical" style={{ width: '100%' }} size="middle">
+          {fbTarget?.type === 'inaccurate' && (
+            <Select
+              style={{ width: '100%' }}
+              value={fbReason}
+              onChange={setFbReason}
+              options={[
+                { label: '指标口径偏差', value: '指标口径偏差' },
+                { label: '筛选条件 / 时间范围理解错误', value: '筛选条件偏差' },
+                { label: '关联表或字段选择错误', value: '字段/关系错误' },
+                { label: '其他问题', value: '其他' },
+              ]}
             />
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
-              {comparedTurns.map((t) => (
-                <Card key={t.id} size="small" title={`第 ${t.turnIndex} 轮 · Plan v${t.planVersion}`}>
-                  <Descriptions column={1} size="small" bordered>
-                    <Descriptions.Item label="原问题">{t.question}</Descriptions.Item>
-                    <Descriptions.Item label="指标">
-                      {t.result?.basis.metrics.join('、')}
-                    </Descriptions.Item>
-                    <Descriptions.Item label="维度">
-                      {t.result?.basis.dimensions.join('、')}
-                    </Descriptions.Item>
-                    <Descriptions.Item label="过滤">
-                      {t.result?.basis.filters.join(' 且 ') || '无'}
-                    </Descriptions.Item>
-                    <Descriptions.Item label="时间范围">
-                      {t.result?.basis.timeRange}
-                    </Descriptions.Item>
-                    <Descriptions.Item label="总行数">
-                      {t.result?.rowCount.toLocaleString()} 行
-                    </Descriptions.Item>
-                  </Descriptions>
-                </Card>
-              ))}
-            </div>
-          </Space>
-        )}
-      </Drawer>
+          )}
+          <Input.TextArea
+            rows={3}
+            placeholder="补充说明（例如：实际口径应剔除退款订单）"
+            value={fbComment}
+            onChange={(e) => setFbComment(e.target.value)}
+          />
+        </Space>
+      </Modal>
     </div>
   );
 }

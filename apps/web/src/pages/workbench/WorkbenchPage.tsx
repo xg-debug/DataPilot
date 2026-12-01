@@ -1,326 +1,590 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import {
-  Alert,
   Button,
   Card,
   Col,
-  Empty,
   Input,
   List,
   Row,
+  Segmented,
   Select,
   Space,
-  Tag,
+  Spin,
   Typography,
   message,
 } from 'antd';
 import {
   ArrowRightOutlined,
   BarChartOutlined,
+  CheckCircleOutlined,
+  ClockCircleOutlined,
   DatabaseOutlined,
   ExclamationCircleOutlined,
+  MessageOutlined,
   PlusOutlined,
   SendOutlined,
 } from '@ant-design/icons';
-import { usePrototypeStore } from '../../store/usePrototypeStore';
+import { getWorkspaceSummary } from '../../api/workspace';
+import { listDatasets } from '../../api/datasets';
+import { listSavedAnalyses } from '../../api/analyses';
+import { createQuerySession, listQuerySessions } from '../../api/query';
+import { ApiError } from '../../api/client';
 import { DatasetStatusTag } from '../../components/StatusTag';
 
 const { Title, Text } = Typography;
 
 const SAMPLE_PROMPTS = [
-  '最近 30 天各渠道的成功订单量和实付总额是多少？',
-  '按大区对比最近 30 天成功支付总额',
-  '最近 7 天哪些渠道投放 ROI 表现最好？',
+  '最近 30 天各渠道订单量与实付总额',
+  '按地区对比最近 30 天支付总额',
+  '各品类订单数量与平均客单价',
 ];
+
+function CompactEmpty({ text, action }: { text: string; action?: React.ReactNode }) {
+  return (
+    <div
+      style={{
+        padding: '28px 12px',
+        textAlign: 'center',
+        color: 'var(--dp-text-muted)',
+        fontSize: 13,
+      }}
+    >
+      <div>{text}</div>
+      {action && <div style={{ marginTop: 10 }}>{action}</div>}
+    </div>
+  );
+}
 
 export function WorkbenchPage() {
   const navigate = useNavigate();
-  const { datasets, analyses, feedbacks, relations, tasks, createSession, startTurn } =
-    usePrototypeStore();
-
-  const availableDatasets = datasets.filter((d) => d.status === 'AVAILABLE');
-  const [selectedDatasetId, setSelectedDatasetId] = useState<string | undefined>(
-    availableDatasets[0]?.id
-  );
+  const [selectedDatasetId, setSelectedDatasetId] = useState<string | undefined>(undefined);
   const [question, setQuestion] = useState('');
+  const [rightTab, setRightTab] = useState<'pending' | 'sessions'>('pending');
 
-  const pendingItems = [
-    ...datasets
-      .filter((d) => d.status === 'NEEDS_REPAIR' || d.status === 'CONNECTION_ERROR')
-      .map((d) => ({
-        id: d.id,
-        severity: d.status === 'CONNECTION_ERROR' ? ('error' as const) : ('warning' as const),
-        title: `${d.name}（${d.status === 'CONNECTION_ERROR' ? '连接异常' : 'Schema 变更需修复'}）`,
-        desc: d.schemaDiffNote || '请检查数据源结构与依赖语义',
-        path: `/datasets/${d.id}`,
-      })),
-    ...relations
-      .filter((r) => r.status === 'DRAFT')
-      .map((r) => ({
-        id: r.id,
-        severity: 'warning' as const,
-        title: `待审核 AI 推荐表关联：${r.leftTable} ↔ ${r.rightTable}`,
-        desc: r.riskWarning || '未人工确认的关联不得用于正式 JOIN',
-        path: '/semantics',
-      })),
-    ...feedbacks
-      .filter((f) => f.status === 'PENDING')
-      .map((f) => ({
-        id: f.id,
-        severity: 'info' as const,
-        title: `待处理查询反馈：${f.reasonType}`,
-        desc: f.question,
-        path: '/query',
-      })),
-    ...tasks
-      .filter((t) => t.status === 'FAILED')
-      .map((t) => ({
-        id: t.id,
-        severity: 'error' as const,
-        title: `后台任务失败：${t.title}`,
-        desc: t.errorMessage || t.stageMessage,
-        path: '/datasets',
-      })),
-  ];
+  const summaryQuery = useQuery({
+    queryKey: ['workspace-summary'],
+    queryFn: () => getWorkspaceSummary(),
+  });
 
-  const handleQuickAsk = (customQuestion?: string) => {
-    const q = (customQuestion ?? question).trim();
+  const datasetsQuery = useQuery({
+    queryKey: ['datasets'],
+    queryFn: () => listDatasets(),
+  });
+
+  const analysesQuery = useQuery({
+    queryKey: ['analyses'],
+    queryFn: () => listSavedAnalyses(),
+  });
+
+  const sessionsQuery = useQuery({
+    queryKey: ['sessions'],
+    queryFn: () => listQuerySessions(),
+  });
+
+  const allDatasets = datasetsQuery.data?.items || [];
+  const availableDatasets = allDatasets.filter((d) => d.status === 'AVAILABLE');
+  const allAnalyses = analysesQuery.data?.items || [];
+  const sessions = sessionsQuery.data?.items || [];
+
+  useEffect(() => {
+    if (!selectedDatasetId && availableDatasets.length > 0) {
+      setSelectedDatasetId(availableDatasets[0].id);
+    }
+  }, [availableDatasets, selectedDatasetId]);
+
+  const startAskMutation = useMutation({
+    mutationFn: async () => {
+      if (!selectedDatasetId) {
+        throw new Error('请先选择一个可用数据集');
+      }
+      if (!question.trim()) {
+        throw new Error('请输入分析问题');
+      }
+      const sess = await createQuerySession(selectedDatasetId, question.trim().slice(0, 32));
+      return { sess, q: question.trim() };
+    },
+    onSuccess: ({ sess, q }) => {
+      navigate('/query', {
+        state: {
+          sessionId: sess.id,
+          datasetId: sess.dataset_id,
+          initialQuestion: q,
+        },
+      });
+    },
+    onError: (err) => {
+      message.error(err instanceof ApiError ? err.message : (err as Error).message);
+    },
+  });
+
+  const handleQuickAsk = () => {
     if (!selectedDatasetId) {
-      message.warning('请先选择一个可用数据集（快捷问数必须明确绑定单数据集）');
+      message.warning('请先接入一个可用数据集');
       return;
     }
-    if (!q) {
-      message.warning('请输入业务问题');
+    if (!question.trim()) {
+      message.warning('请输入分析问题');
       return;
     }
-    const session = createSession(selectedDatasetId, q.slice(0, 20));
-    if (!session) {
-      message.error('当前所选数据集不可用');
-      return;
+    startAskMutation.mutate();
+  };
+
+  const summary = summaryQuery.data;
+  const recentDatasets = summary?.recent_datasets || [];
+  const recentAnalyses = summary?.recent_analyses || [];
+  const pendingItems = summary?.pending_items || [];
+  const activeAnalysesCount = allAnalyses.filter((a) => a.status === 'ACTIVE').length;
+
+  const handlePendingClick = (item: { kind: string; id: string }) => {
+    if (item.kind === 'DATASET_NEEDS_REPAIR') {
+      navigate(`/datasets/${item.id}`);
+    } else if (item.kind.startsWith('ANALYSIS_')) {
+      navigate('/analyses');
+    } else {
+      navigate('/datasets');
     }
-    startTurn(session.id, q);
-    navigate('/query', { state: { autoSimulateQuestion: q, sessionId: session.id } });
   };
 
   return (
-    <Space direction="vertical" size="large" style={{ width: '100%' }}>
-      {/* 快捷问数区 */}
-      <Card
-        style={{
-          borderRadius: 14,
-          background: 'linear-gradient(120deg, #FFFFFF 0%, #F0F7FF 100%)',
-          border: '1px solid #DBEAFE',
-        }}
-      >
-        <Row gutter={[20, 16]} align="middle">
-          <Col xs={24} lg={16}>
-            <Title level={4} style={{ marginTop: 0, marginBottom: 6 }}>
-              快捷自然语言问数
-            </Title>
-            <Text type="secondary">
-              选择一个已授权的数据集，直接提问。系统将自动创建绑定该数据集的独立问数会话（不跨越多个数据源）。
-            </Text>
-
-            <Space.Compact style={{ width: '100%', marginTop: 14 }}>
-              <Select
-                style={{ width: 260 }}
-                placeholder="必选：选择可用数据集"
-                value={selectedDatasetId}
-                onChange={setSelectedDatasetId}
-                options={availableDatasets.map((d) => ({
-                  value: d.id,
-                  label: `${d.name} (${d.sourceType})`,
-                }))}
-              />
-              <Input
-                value={question}
-                onChange={(e) => setQuestion(e.target.value)}
-                onPressEnter={() => handleQuickAsk()}
-                placeholder="例如：最近 30 天各渠道的成功订单量和实付总额是多少？"
-              />
-              <Button type="primary" icon={<SendOutlined />} onClick={() => handleQuickAsk()}>
-                发起问数
-              </Button>
-            </Space.Compact>
-
-            <div style={{ marginTop: 12, display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-              <Text type="secondary" style={{ fontSize: 12, lineHeight: '24px' }}>
-                推荐问法：
-              </Text>
-              {SAMPLE_PROMPTS.map((p) => (
-                <Tag
-                  key={p}
-                  color="blue"
-                  style={{ cursor: 'pointer', padding: '2px 10px' }}
-                  onClick={() => setQuestion(p)}
-                >
-                  {p}
-                </Tag>
-              ))}
-            </div>
-          </Col>
-
-          <Col xs={24} lg={8}>
-            <Card size="small" style={{ background: '#FFFFFF' }}>
-              <Space direction="vertical" size={6} style={{ width: '100%' }}>
-                <Text strong>快速接入数据</Text>
-                <Text type="secondary" style={{ fontSize: 12 }}>
-                  支持严格校验的 Excel (.xlsx) / CSV 导入，或复用只读 MySQL 连接并勾选授权表。
-                </Text>
-                <Button
-                  type="primary"
-                  ghost
-                  icon={<PlusOutlined />}
-                  onClick={() => navigate('/datasets/new')}
-                >
-                  新建数据集
-                </Button>
-              </Space>
-            </Card>
-          </Col>
-        </Row>
-      </Card>
-
-      <Row gutter={[16, 16]}>
-        {/* 最近数据集 */}
-        <Col xs={24} lg={12}>
-          <Card
-            title={
-              <Space>
-                <DatabaseOutlined />
-                <span>最近数据集</span>
-              </Space>
-            }
-            extra={
-              <Button type="link" onClick={() => navigate('/datasets')}>
-                全部数据集 <ArrowRightOutlined />
-              </Button>
-            }
-          >
-            <List
-              dataSource={datasets.slice(0, 4)}
-              renderItem={(ds) => (
-                <List.Item
-                  actions={[
-                    <Button
-                      key="detail"
-                      size="small"
-                      onClick={() => navigate(`/datasets/${ds.id}`)}
-                    >
-                      详情
-                    </Button>,
-                    <Button
-                      key="ask"
-                      size="small"
-                      type="primary"
-                      ghost
-                      disabled={ds.status !== 'AVAILABLE'}
-                      onClick={() => {
-                        const s = createSession(ds.id);
-                        if (s) navigate('/query');
-                      }}
-                    >
-                      问数
-                    </Button>,
-                  ]}
-                >
-                  <List.Item.Meta
-                    title={
-                      <Space>
-                        <Text strong>{ds.name}</Text>
-                        <Tag>{ds.sourceType}</Tag>
-                        <DatasetStatusTag status={ds.status} />
-                      </Space>
-                    }
-                    description={`授权对象 ${ds.tableCount} 个 · 更新于 ${ds.updatedAt}`}
-                  />
-                </List.Item>
-              )}
-            />
-          </Card>
-        </Col>
-
-        {/* 最近分析 */}
-        <Col xs={24} lg={12}>
-          <Card
-            title={
-              <Space>
-                <BarChartOutlined />
-                <span>最近保存的分析</span>
-              </Space>
-            }
-            extra={
-              <Button type="link" onClick={() => navigate('/analyses')}>
-                我的分析 <ArrowRightOutlined />
-              </Button>
-            }
-          >
-            <List
-              dataSource={analyses.slice(0, 4)}
-              renderItem={(ana) => (
-                <List.Item
-                  actions={[
-                    <Button
-                      key="open"
-                      size="small"
-                      onClick={() => navigate('/analyses', { state: { selectedId: ana.id } })}
-                    >
-                      {ana.status === 'DATASOURCE_DELETED' ? '查看定义' : '查看/重跑'}
-                    </Button>,
-                  ]}
-                >
-                  <List.Item.Meta
-                    title={
-                      <Space>
-                        <Text strong>{ana.title}</Text>
-                        {ana.status === 'NORMAL' && <Tag color="success">正常</Tag>}
-                        {ana.status === 'NEEDS_REPAIR' && <Tag color="warning">需修复</Tag>}
-                        {ana.status === 'LAST_RUN_FAILED' && <Tag color="error">最近失败</Tag>}
-                        {ana.status === 'DATASOURCE_DELETED' && (
-                          <Tag color="default">数据源已删除</Tag>
-                        )}
-                      </Space>
-                    }
-                    description={`数据集：${ana.datasetName} · 最近成功：${ana.lastSuccessAt}`}
-                  />
-                </List.Item>
-              )}
-            />
-          </Card>
-        </Col>
-      </Row>
-
-      {/* 待处理事项 */}
-      <Card
-        title={
-          <Space>
-            <ExclamationCircleOutlined style={{ color: '#F59E0B' }} />
-            <span>待处理事项（{pendingItems.length}）</span>
+    <div style={{ maxWidth: 1180, margin: '0 auto' }}>
+      <Space direction="vertical" size={16} style={{ width: '100%' }}>
+        {/* Header bar */}
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: 12,
+          }}
+        >
+          <Title level={4} style={{ margin: 0, letterSpacing: '-0.02em' }}>
+            工作台
+          </Title>
+          <Space size={8}>
+            <Button icon={<PlusOutlined />} onClick={() => navigate('/datasets/new')}>
+              导入数据
+            </Button>
+            <Button type="primary" icon={<MessageOutlined />} onClick={() => navigate('/query')}>
+              新建问数
+            </Button>
           </Space>
-        }
-      >
-        {pendingItems.length === 0 ? (
-          <Empty description="当前暂无待处理事项" />
+        </div>
+
+        {/* Clean flat B2B query card */}
+        <Card styles={{ body: { padding: 18 } }}>
+          <Space direction="vertical" size={12} style={{ width: '100%' }}>
+            <div className="dp-query-surface">
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  marginBottom: 10,
+                }}
+              >
+                <Text strong style={{ fontSize: 13.5 }}>
+                  快速问数
+                </Text>
+                {availableDatasets.length === 0 && !datasetsQuery.isLoading && (
+                  <Button
+                    type="link"
+                    size="small"
+                    icon={<PlusOutlined />}
+                    onClick={() => navigate('/datasets/new')}
+                    style={{ padding: 0 }}
+                  >
+                    接入首个数据集
+                  </Button>
+                )}
+              </div>
+
+              <Row gutter={[10, 10]} align="middle">
+                <Col xs={24} md={7}>
+                  <Select
+                    style={{ width: '100%' }}
+                    size="large"
+                    placeholder="选择数据集"
+                    loading={datasetsQuery.isLoading}
+                    value={selectedDatasetId}
+                    onChange={setSelectedDatasetId}
+                    options={availableDatasets.map((d) => ({
+                      label: d.name,
+                      value: d.id,
+                    }))}
+                  />
+                </Col>
+                <Col xs={24} md={13}>
+                  <Input
+                    size="large"
+                    placeholder="输入业务问题，生成查询结果与图表..."
+                    value={question}
+                    onChange={(e) => setQuestion(e.target.value)}
+                    onPressEnter={handleQuickAsk}
+                  />
+                </Col>
+                <Col xs={24} md={4}>
+                  <Button
+                    type="primary"
+                    size="large"
+                    block
+                    icon={<SendOutlined />}
+                    loading={startAskMutation.isPending}
+                    onClick={handleQuickAsk}
+                  >
+                    立即分析
+                  </Button>
+                </Col>
+              </Row>
+            </div>
+
+            <Space wrap size={[8, 8]}>
+              {SAMPLE_PROMPTS.map((prompt) => (
+                <span
+                  key={prompt}
+                  className="dp-prompt-chip"
+                  onClick={() => setQuestion(prompt)}
+                >
+                  {prompt}
+                </span>
+              ))}
+            </Space>
+          </Space>
+        </Card>
+
+        {/* 4-column flat B2B KPI Strip */}
+        <Card styles={{ body: { padding: 0 } }}>
+          <Row>
+            <Col
+              xs={12}
+              lg={6}
+              style={{ padding: '16px 20px', borderRight: '1px solid var(--dp-border)' }}
+            >
+              <Space size={8} style={{ marginBottom: 8 }}>
+                <span
+                  className="dp-icon-badge"
+                  style={{ background: 'var(--dp-sky-bg)', color: 'var(--dp-sky-fg)' }}
+                >
+                  <DatabaseOutlined />
+                </span>
+                <Text type="secondary" style={{ fontSize: 13 }}>
+                  可用数据集
+                </Text>
+              </Space>
+              <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 8 }}>
+                <span className="dp-kpi-num">{availableDatasets.length}</span>
+                <span className="dp-pill dp-pill-sky">共 {allDatasets.length} 个</span>
+              </div>
+            </Col>
+
+            <Col
+              xs={12}
+              lg={6}
+              style={{ padding: '16px 20px', borderRight: '1px solid var(--dp-border)' }}
+            >
+              <Space size={8} style={{ marginBottom: 8 }}>
+                <span
+                  className="dp-icon-badge"
+                  style={{ background: 'var(--dp-slate-bg)', color: 'var(--dp-slate-fg)' }}
+                >
+                  <BarChartOutlined />
+                </span>
+                <Text type="secondary" style={{ fontSize: 13 }}>
+                  我的分析
+                </Text>
+              </Space>
+              <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 8 }}>
+                <span className="dp-kpi-num">{allAnalyses.length}</span>
+                <span className="dp-pill dp-pill-slate">{activeAnalysesCount} 个正常</span>
+              </div>
+            </Col>
+
+            <Col
+              xs={12}
+              lg={6}
+              style={{ padding: '16px 20px', borderRight: '1px solid var(--dp-border)' }}
+            >
+              <Space size={8} style={{ marginBottom: 8 }}>
+                <span
+                  className="dp-icon-badge"
+                  style={{ background: 'var(--dp-mint-bg)', color: 'var(--dp-mint-fg)' }}
+                >
+                  <MessageOutlined />
+                </span>
+                <Text type="secondary" style={{ fontSize: 13 }}>
+                  分析会话
+                </Text>
+              </Space>
+              <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 8 }}>
+                <span className="dp-kpi-num">{sessions.length}</span>
+                <span
+                  className="dp-pill dp-pill-mint"
+                  style={{ cursor: 'pointer' }}
+                  onClick={() => navigate('/query')}
+                >
+                  进入
+                </span>
+              </div>
+            </Col>
+
+            <Col xs={12} lg={6} style={{ padding: '16px 20px' }}>
+              <Space size={8} style={{ marginBottom: 8 }}>
+                <span
+                  className="dp-icon-badge"
+                  style={{
+                    background: pendingItems.length > 0 ? 'var(--dp-amber-bg)' : 'var(--dp-mint-bg)',
+                    color: pendingItems.length > 0 ? 'var(--dp-amber-fg)' : 'var(--dp-mint-fg)',
+                  }}
+                >
+                  {pendingItems.length > 0 ? <ExclamationCircleOutlined /> : <CheckCircleOutlined />}
+                </span>
+                <Text type="secondary" style={{ fontSize: 13 }}>
+                  待处理事项
+                </Text>
+              </Space>
+              <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 8 }}>
+                <span className="dp-kpi-num">{pendingItems.length}</span>
+                <span
+                  className={`dp-pill ${
+                    pendingItems.length > 0 ? 'dp-pill-amber' : 'dp-pill-mint'
+                  }`}
+                >
+                  {pendingItems.length > 0 ? '需跟进' : '已清零'}
+                </span>
+              </div>
+            </Col>
+          </Row>
+        </Card>
+
+        {summaryQuery.isLoading ? (
+          <div style={{ textAlign: 'center', padding: 40 }}>
+            <Spin />
+          </div>
         ) : (
-          <Space direction="vertical" style={{ width: '100%' }}>
-            {pendingItems.map((item) => (
-              <Alert
-                key={item.id}
-                type={item.severity}
-                showIcon
-                message={item.title}
-                description={item.desc}
-                action={
-                  <Button size="small" onClick={() => navigate(item.path)}>
-                    前往处理
+          <Row gutter={[16, 16]} align="top">
+            <Col xs={24} lg={15}>
+              <Space direction="vertical" size={16} style={{ width: '100%' }}>
+                <Card
+                  title="最近数据集"
+                  extra={
+                    <Button size="small" onClick={() => navigate('/datasets')}>
+                      查看全部
+                    </Button>
+                  }
+                >
+                  {recentDatasets.length === 0 ? (
+                    <CompactEmpty
+                      text="暂无数据集"
+                      action={
+                        <Button
+                          size="small"
+                          type="primary"
+                          ghost
+                          icon={<PlusOutlined />}
+                          onClick={() => navigate('/datasets/new')}
+                        >
+                          上传 Excel / 连接 MySQL
+                        </Button>
+                      }
+                    />
+                  ) : (
+                    <List
+                      dataSource={recentDatasets}
+                      renderItem={(ds) => (
+                        <List.Item
+                          style={{ padding: '10px 0' }}
+                          actions={[
+                            <Button
+                              key="open"
+                              size="small"
+                              onClick={() => navigate(`/datasets/${ds.id}`)}
+                            >
+                              详情
+                            </Button>,
+                          ]}
+                        >
+                          <List.Item.Meta
+                            avatar={
+                              <span
+                                className="dp-icon-badge"
+                                style={{
+                                  width: 34,
+                                  height: 34,
+                                  borderRadius: 8,
+                                  background:
+                                    ds.source_type === 'MYSQL'
+                                      ? 'var(--dp-slate-bg)'
+                                      : 'var(--dp-sky-bg)',
+                                  color:
+                                    ds.source_type === 'MYSQL'
+                                      ? 'var(--dp-slate-fg)'
+                                      : 'var(--dp-sky-fg)',
+                                }}
+                              >
+                                <DatabaseOutlined />
+                              </span>
+                            }
+                            title={
+                              <Space size={8}>
+                                <Text strong>{ds.name}</Text>
+                                <DatasetStatusTag status={ds.status} />
+                              </Space>
+                            }
+                            description={
+                              <Text type="secondary" style={{ fontSize: 12 }}>
+                                {ds.source_type} · {new Date(ds.updated_at).toLocaleDateString()}
+                              </Text>
+                            }
+                          />
+                        </List.Item>
+                      )}
+                    />
+                  )}
+                </Card>
+
+                <Card
+                  title="最近分析资产"
+                  extra={
+                    <Button size="small" onClick={() => navigate('/analyses')}>
+                      查看全部
+                    </Button>
+                  }
+                >
+                  {recentAnalyses.length === 0 ? (
+                    <CompactEmpty text="暂无保存的分析资产" />
+                  ) : (
+                    <Row gutter={[12, 12]}>
+                      {recentAnalyses.slice(0, 4).map((item) => (
+                        <Col xs={24} sm={12} key={item.id}>
+                          <div
+                            className="dp-mini-card"
+                            onClick={() => navigate('/analyses')}
+                          >
+                            <div
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                marginBottom: 8,
+                              }}
+                            >
+                              <Text strong ellipsis style={{ maxWidth: 160 }}>
+                                {item.name}
+                              </Text>
+                              <DatasetStatusTag status={item.status} />
+                            </div>
+                            <div
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                              }}
+                            >
+                              <span
+                                className={`dp-pill ${
+                                  item.last_run_status === 'SUCCEEDED'
+                                    ? 'dp-pill-mint'
+                                    : 'dp-pill-amber'
+                                }`}
+                              >
+                                {item.last_run_status === 'SUCCEEDED' ? '运行正常' : '需检查'}
+                              </span>
+                              <ArrowRightOutlined
+                                style={{ fontSize: 12, color: 'var(--dp-text-muted)' }}
+                              />
+                            </div>
+                          </div>
+                        </Col>
+                      ))}
+                    </Row>
+                  )}
+                </Card>
+              </Space>
+            </Col>
+
+            <Col xs={24} lg={9}>
+              <Card
+                title="工作动态"
+                extra={
+                  <Button size="small" onClick={() => navigate('/query')}>
+                    打开会话
                   </Button>
                 }
-              />
-            ))}
-          </Space>
+              >
+                <Segmented
+                  block
+                  style={{ marginBottom: 14 }}
+                  value={rightTab}
+                  onChange={(v) => setRightTab(v as 'pending' | 'sessions')}
+                  options={[
+                    { label: `待处理 (${pendingItems.length})`, value: 'pending' },
+                    { label: `最近会话 (${sessions.length})`, value: 'sessions' },
+                  ]}
+                />
+
+                {rightTab === 'pending' ? (
+                  pendingItems.length === 0 ? (
+                    <CompactEmpty text="当前无待处理事项" />
+                  ) : (
+                    <Space direction="vertical" size={10} style={{ width: '100%' }}>
+                      {pendingItems.map((item) => (
+                        <div
+                          key={item.id}
+                          className="dp-mini-card"
+                          onClick={() => handlePendingClick(item)}
+                        >
+                          <div style={{ fontWeight: 500, fontSize: 13.5, marginBottom: 6 }}>
+                            {item.title}
+                          </div>
+                          <span className="dp-pill dp-pill-amber">点击前往处理</span>
+                        </div>
+                      ))}
+                    </Space>
+                  )
+                ) : sessions.length === 0 ? (
+                  <CompactEmpty text="暂无问数会话" />
+                ) : (
+                  <Space direction="vertical" size={10} style={{ width: '100%' }}>
+                    {sessions.slice(0, 6).map((sess) => (
+                      <div
+                        key={sess.id}
+                        className="dp-mini-card"
+                        onClick={() =>
+                          navigate('/query', {
+                            state: { sessionId: sess.id, datasetId: sess.dataset_id },
+                          })
+                        }
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            marginBottom: 4,
+                          }}
+                        >
+                          <Text strong ellipsis style={{ maxWidth: 190 }}>
+                            {sess.title}
+                          </Text>
+                          <ArrowRightOutlined
+                            style={{ fontSize: 12, color: 'var(--dp-text-muted)' }}
+                          />
+                        </div>
+                        <Space size={6} style={{ fontSize: 12, color: 'var(--dp-text-muted)' }}>
+                          <ClockCircleOutlined />
+                          <span>{sess.dataset_name || '数据集'}</span>
+                        </Space>
+                      </div>
+                    ))}
+                  </Space>
+                )}
+              </Card>
+            </Col>
+          </Row>
         )}
-      </Card>
-    </Space>
+      </Space>
+    </div>
   );
 }

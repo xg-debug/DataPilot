@@ -36,7 +36,8 @@ class RegisterResponse(BaseModel):
 
 class VerifyEmailRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    verification_token: str = Field(..., min_length=16, max_length=256)
+    email: str = Field(..., min_length=3, max_length=255)
+    code: str = Field(..., pattern=r"^\d{6}$")
 
 
 class VerifyEmailResponse(BaseModel):
@@ -56,7 +57,8 @@ class ForgotPasswordRequest(BaseModel):
 
 class ResetPasswordRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    reset_token: str = Field(..., min_length=16, max_length=256)
+    email: str = Field(..., min_length=3, max_length=255)
+    code: str = Field(..., pattern=r"^\d{6}$")
     new_password: str = Field(..., min_length=8, max_length=128)
 
 

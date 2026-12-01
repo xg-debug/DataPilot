@@ -38,6 +38,16 @@ def test_alembic_upgrade_downgrade_reupgrade(tmp_path: Path, monkeypatch) -> Non
             "semantic_term",
             "metric_definition",
             "sql_example",
+            "query_session",
+            "query_turn",
+            "query_attempt",
+            "query_plan_version",
+            "query_clarification",
+            "query_execution",
+            "query_result",
+            "saved_analysis",
+            "export_job",
+            "query_feedback",
             "alembic_version",
         }.issubset(tables)
     finally:
@@ -53,6 +63,11 @@ def test_alembic_upgrade_downgrade_reupgrade(tmp_path: Path, monkeypatch) -> Non
         assert "background_task" not in tables_after_downgrade
         assert "dataset" not in tables_after_downgrade
         assert "metric_definition" not in tables_after_downgrade
+        assert "query_session" not in tables_after_downgrade
+        assert "query_result" not in tables_after_downgrade
+        assert "saved_analysis" not in tables_after_downgrade
+        assert "export_job" not in tables_after_downgrade
+        assert "query_feedback" not in tables_after_downgrade
     finally:
         engine.dispose()
 
@@ -75,6 +90,16 @@ def test_alembic_upgrade_downgrade_reupgrade(tmp_path: Path, monkeypatch) -> Non
             "semantic_term",
             "metric_definition",
             "sql_example",
+            "query_session",
+            "query_turn",
+            "query_attempt",
+            "query_plan_version",
+            "query_clarification",
+            "query_execution",
+            "query_result",
+            "saved_analysis",
+            "export_job",
+            "query_feedback",
         }.issubset(tables_reupgraded)
     finally:
         engine.dispose()

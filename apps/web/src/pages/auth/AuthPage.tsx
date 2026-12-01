@@ -4,12 +4,10 @@ import {
   Alert,
   Button,
   Card,
-  Divider,
   Form,
   Input,
   Result,
   Space,
-  Spin,
   Tabs,
   Typography,
   message,
@@ -36,7 +34,7 @@ export function AuthPage({ initialMode = 'login' }: AuthPageProps) {
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams] = useSearchParams();
-  const queryToken = searchParams.get('token') || '';
+  const queryEmail = searchParams.get('email') || '';
 
   const {
     status,
@@ -52,21 +50,15 @@ export function AuthPage({ initialMode = 'login' }: AuthPageProps) {
         ? 'forgot'
         : 'login'
   );
-  const [pendingVerifyEmail, setPendingVerifyEmail] = useState<string | null>(null);
-  const [resetStep, setResetStep] = useState<'request' | 'confirm'>(
-    initialMode === 'reset' || (initialMode !== 'verify' && Boolean(queryToken))
-      ? 'confirm'
-      : 'request'
+  const [pendingVerifyEmail, setPendingVerifyEmail] = useState<string | null>(
+    initialMode === 'verify' ? queryEmail || '' : null
   );
-  const [verifyState, setVerifyState] = useState<{
-    submitting: boolean;
-    succeeded: boolean;
-    errorMessage?: string;
-    verifiedEmail?: string;
-  }>({
-    submitting: false,
-    succeeded: false,
-  });
+  const [resendCooldown, setResendCooldown] = useState<number>(0);
+
+  const [resetStep, setResetStep] = useState<'request' | 'confirm'>(
+    initialMode === 'reset' ? 'confirm' : 'request'
+  );
+  const [resetEmail, setResetEmail] = useState<string>(queryEmail);
 
   const [loginLoading, setLoginLoading] = useState(false);
   const [registerLoading, setRegisterLoading] = useState(false);
@@ -84,45 +76,24 @@ export function AuthPage({ initialMode = 'login' }: AuthPageProps) {
       ?.pathname || '/workbench';
 
   useEffect(() => {
-    if (initialMode === 'reset' && queryToken) {
-      setTab('forgot');
-      setResetStep('confirm');
-      resetForm.setFieldsValue({ reset_token: queryToken });
-    }
-  }, [initialMode, queryToken, resetForm]);
+    if (resendCooldown <= 0) return;
+    const timer = window.setTimeout(() => {
+      setResendCooldown((prev) => Math.max(0, prev - 1));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [resendCooldown]);
 
   useEffect(() => {
-    if (initialMode !== 'verify' || !queryToken) {
-      return;
+    if (resetStep === 'confirm' && resetEmail) {
+      resetForm.setFieldsValue({ email: resetEmail });
     }
-    let cancelled = false;
-    setVerifyState({ submitting: true, succeeded: false });
-    authApi
-      .verifyEmail(queryToken)
-      .then((res) => {
-        if (cancelled) return;
-        setVerifyState({
-          submitting: false,
-          succeeded: true,
-          verifiedEmail: res.user.email,
-        });
-      })
-      .catch((err: unknown) => {
-        if (cancelled) return;
-        const msg =
-          err instanceof ApiError
-            ? `${err.code}: ${err.message}`
-            : '邮箱验证失败，请重新申请验证邮件。';
-        setVerifyState({
-          submitting: false,
-          succeeded: false,
-          errorMessage: msg,
-        });
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [initialMode, queryToken]);
+  }, [resetStep, resetEmail, resetForm]);
+
+  useEffect(() => {
+    if (pendingVerifyEmail !== null) {
+      verifyForm.setFieldsValue({ email: pendingVerifyEmail });
+    }
+  }, [pendingVerifyEmail, verifyForm]);
 
   if (
     status === 'authenticated' &&
@@ -134,7 +105,7 @@ export function AuthPage({ initialMode = 'login' }: AuthPageProps) {
 
   const formatApiError = (err: unknown, fallback: string) => {
     if (err instanceof ApiError) {
-      return `${err.code}: ${err.message}`;
+      return err.message;
     }
     return fallback;
   };
@@ -145,12 +116,13 @@ export function AuthPage({ initialMode = 'login' }: AuthPageProps) {
     try {
       const res = await authApi.login(values.email, values.password);
       setAuthenticated(res.access_token, res.user);
-      message.success('登录成功，已建立安全 HttpOnly Refresh 会话');
+      message.success('登录成功，欢迎回来');
       navigate(redirectTarget, { replace: true });
     } catch (err) {
       if (err instanceof ApiError && err.code === 'ACCOUNT_EMAIL_UNVERIFIED') {
-        setPendingVerifyEmail(values.email.trim().toLowerCase());
-        message.warning('ACCOUNT_EMAIL_UNVERIFIED: 请先完成邮箱验证后再登录。');
+        const cleanEmail = values.email.trim().toLowerCase();
+        setPendingVerifyEmail(cleanEmail);
+        message.warning('账号尚未激活，请输入邮箱验证码完成激活。');
       } else {
         setFormError(formatApiError(err, '登录失败，请检查邮箱与密码。'));
       }
@@ -165,6 +137,7 @@ export function AuthPage({ initialMode = 'login' }: AuthPageProps) {
     try {
       const res = await authApi.register(values.email, values.password);
       setPendingVerifyEmail(res.email);
+      setResendCooldown(60);
       message.success(res.message);
     } catch (err) {
       setFormError(formatApiError(err, '注册失败，请稍后重试。'));
@@ -174,40 +147,59 @@ export function AuthPage({ initialMode = 'login' }: AuthPageProps) {
   };
 
   const handleResendVerification = async () => {
-    if (!pendingVerifyEmail) return;
+    const emailToUse = (
+      pendingVerifyEmail ||
+      String(verifyForm.getFieldValue('email') || '')
+    ).trim();
+    if (!emailToUse) {
+      message.warning('请先填写需要激活的邮箱地址');
+      return;
+    }
     setFormError(null);
     setResendLoading(true);
     try {
-      const res = await authApi.resendVerification(pendingVerifyEmail);
+      const res = await authApi.resendVerification(emailToUse);
+      setResendCooldown(60);
       message.info(res.message);
     } catch (err) {
-      message.error(formatApiError(err, '重发验证邮件失败，请稍后再试。'));
+      message.error(formatApiError(err, '重发验证码失败，请稍后再试。'));
     } finally {
       setResendLoading(false);
     }
   };
 
-  const handleManualVerify = async (values: { verification_token: string }) => {
+  const handleVerifyCode = async (values: { email?: string; code: string }) => {
+    const targetEmail = (pendingVerifyEmail || values.email || '').trim();
+    if (!targetEmail) {
+      setFormError('请填写待激活的邮箱地址');
+      return;
+    }
     setFormError(null);
     setVerifyManualLoading(true);
     try {
-      const res = await authApi.verifyEmail(values.verification_token.trim());
+      const res = await authApi.verifyEmail(targetEmail, values.code.trim());
       message.success(res.message);
       setPendingVerifyEmail(null);
       setTab('login');
       verifyForm.resetFields();
+      if (initialMode === 'verify') {
+        navigate('/auth', { replace: true });
+      }
     } catch (err) {
-      setFormError(formatApiError(err, '验证凭证无效或已过期。'));
+      setFormError(formatApiError(err, '验证码无效或已过期，请重新获取。'));
     } finally {
       setVerifyManualLoading(false);
     }
   };
 
   const handleForgotPassword = async (values: { email: string }) => {
+    const cleanEmail = values.email.trim().toLowerCase();
     setFormError(null);
     setForgotLoading(true);
     try {
-      const res = await authApi.forgotPassword(values.email);
+      const res = await authApi.forgotPassword(cleanEmail);
+      setResetEmail(cleanEmail);
+      setResendCooldown(60);
       message.success(res.message);
       setResetStep('confirm');
     } catch (err) {
@@ -218,13 +210,18 @@ export function AuthPage({ initialMode = 'login' }: AuthPageProps) {
   };
 
   const handleResetPassword = async (values: {
-    reset_token: string;
+    email: string;
+    code: string;
     new_password: string;
   }) => {
     setFormError(null);
     setResetLoading(true);
     try {
-      const res = await authApi.resetPassword(values.reset_token.trim(), values.new_password);
+      const res = await authApi.resetPassword(
+        values.email.trim(),
+        values.code.trim(),
+        values.new_password
+      );
       message.success(res.message);
       resetForm.resetFields();
       setResetStep('request');
@@ -233,94 +230,55 @@ export function AuthPage({ initialMode = 'login' }: AuthPageProps) {
         navigate('/auth', { replace: true });
       }
     } catch (err) {
-      setFormError(formatApiError(err, '重置密码失败，请检查一次性重置凭证。'));
+      setFormError(formatApiError(err, '重置密码失败，请检查邮箱验证码是否正确。'));
     } finally {
       setResetLoading(false);
     }
   };
 
-  if (initialMode === 'verify') {
-    return (
-      <div
-        style={{
-          minHeight: '100vh',
-          background: 'linear-gradient(135deg, #EFF6FF 0%, #F8FAFC 55%, #ECFEFF 100%)',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          padding: 24,
-        }}
-      >
-        <Card style={{ width: 480, borderRadius: 16, boxShadow: '0 12px 32px rgba(15,23,42,0.08)' }}>
-          {verifyState.submitting ? (
-            <div style={{ textAlign: 'center', padding: '32px 0' }}>
-              <Spin size="large" tip="正在校验一次性邮箱激活凭证..." />
-            </div>
-          ) : verifyState.succeeded ? (
-            <Result
-              status="success"
-              title="邮箱验证成功，账号已激活"
-              subTitle={`账号 ${verifyState.verifiedEmail || ''} 已启用（AC-42），一次性验证凭证已消费。`}
-              extra={[
-                <Button
-                  key="to-login"
-                  type="primary"
-                  onClick={() => navigate('/auth', { replace: true })}
-                >
-                  前往登录工作台
-                </Button>,
-              ]}
-            />
-          ) : (
-            <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-              <Result
-                status="error"
-                title="邮箱激活失败或链接已失效"
-                subTitle={
-                  verifyState.errorMessage ||
-                  '请确认一次性激活链接未过期或未被重复使用，您也可以粘贴邮件中的 Token 手动激活。'
-                }
-              />
-              <Form form={verifyForm} layout="vertical" onFinish={handleManualVerify}>
-                <Form.Item
-                  label="一次性验证 Token"
-                  name="verification_token"
-                  rules={[{ required: true, min: 16, message: '请输入完整的验证 Token' }]}
-                >
-                  <Input prefix={<KeyOutlined />} placeholder="粘贴验证邮件中的 token" />
-                </Form.Item>
-                <Space style={{ width: '100%', justifyContent: 'space-between' }}>
-                  <Button onClick={() => navigate('/auth', { replace: true })}>返回登录</Button>
-                  <Button type="primary" htmlType="submit" loading={verifyManualLoading}>
-                    提交验证
-                  </Button>
-                </Space>
-              </Form>
-            </Space>
-          )}
-        </Card>
-      </div>
-    );
-  }
-
   return (
     <div
       style={{
         minHeight: '100vh',
-        background: 'linear-gradient(135deg, #EFF6FF 0%, #F8FAFC 55%, #ECFEFF 100%)',
+        background: '#F7F8FA',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
         padding: 24,
       }}
     >
-      <Card style={{ width: 470, borderRadius: 16, boxShadow: '0 12px 32px rgba(15,23,42,0.08)' }}>
-        <Space direction="vertical" size={4} style={{ width: '100%', marginBottom: 16 }}>
-          <Title level={3} style={{ margin: 0 }}>
-            DataPilot 智能数据分析工作台
-          </Title>
-          <Text type="secondary">
-            个人数据隔离空间 · JWT Access + HttpOnly Refresh Cookie (P-01 / D-11)
+      <Card
+        style={{
+          width: 440,
+          borderRadius: 12,
+          border: '1px solid #E5E7EB',
+          boxShadow: '0 4px 16px rgba(17, 24, 39, 0.04)',
+        }}
+      >
+        <Space direction="vertical" size={6} style={{ width: '100%', marginBottom: 18 }}>
+          <Space size={10} align="center">
+            <div
+              style={{
+                width: 28,
+                height: 28,
+                borderRadius: 6,
+                background: '#2563EB',
+                color: '#FFFFFF',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                fontWeight: 700,
+                fontSize: 14,
+              }}
+            >
+              D
+            </div>
+            <Title level={4} style={{ margin: 0, letterSpacing: '-0.02em' }}>
+              DataPilot
+            </Title>
+          </Space>
+          <Text type="secondary" style={{ fontSize: 13 }}>
+            用自然语言洞察业务数据，让分析更简单
           </Text>
         </Space>
 
@@ -331,7 +289,7 @@ export function AuthPage({ initialMode = 'login' }: AuthPageProps) {
             closable
             onClose={clearExpiredNotice}
             style={{ marginBottom: 14 }}
-            message="登录会话已失效或已被撤销，请重新登录。"
+            message="登录状态已失效，请重新登录。"
           />
         )}
 
@@ -346,19 +304,25 @@ export function AuthPage({ initialMode = 'login' }: AuthPageProps) {
           />
         )}
 
-        {pendingVerifyEmail ? (
+        {pendingVerifyEmail !== null ? (
           <Space direction="vertical" size="middle" style={{ width: '100%' }}>
             <Result
               status="info"
-              title="请前往邮箱完成账号激活"
-              subTitle={`已向 ${pendingVerifyEmail} 发送一次性验证邮件。未验证前无法进入正常登录态（AC-41）。`}
+              style={{ padding: '12px 0' }}
+              title="请输入邮箱验证码完成激活"
+              subTitle={
+                pendingVerifyEmail
+                  ? `已向 ${pendingVerifyEmail} 发送 6 位数字验证码，未验证前暂不可登录。`
+                  : '请输入注册邮箱及收到的 6 位数字验证码。'
+              }
               extra={[
                 <Button
                   key="resend"
                   loading={resendLoading}
+                  disabled={resendCooldown > 0}
                   onClick={handleResendVerification}
                 >
-                  重新发送验证邮件
+                  {resendCooldown > 0 ? `重新发送 (${resendCooldown}s)` : '重新发送验证码'}
                 </Button>,
                 <Button
                   key="back"
@@ -367,27 +331,47 @@ export function AuthPage({ initialMode = 'login' }: AuthPageProps) {
                     setPendingVerifyEmail(null);
                     setFormError(null);
                     setTab('login');
+                    if (initialMode === 'verify') {
+                      navigate('/auth', { replace: true });
+                    }
                   }}
                 >
                   返回登录
                 </Button>,
               ]}
             />
-            <Divider plain style={{ margin: '4px 0' }}>
-              或粘贴邮件中的一次性验证 Token
-            </Divider>
-            <Form form={verifyForm} layout="vertical" onFinish={handleManualVerify}>
+            <Form form={verifyForm} layout="vertical" onFinish={handleVerifyCode}>
+              {!pendingVerifyEmail && (
+                <Form.Item
+                  label="注册邮箱"
+                  name="email"
+                  rules={[
+                    { required: true, message: '请输入注册邮箱' },
+                    { type: 'email', message: '请输入合法邮箱' },
+                  ]}
+                >
+                  <Input prefix={<MailOutlined />} placeholder="name@company.com" />
+                </Form.Item>
+              )}
               <Form.Item
-                label="验证 Token"
-                name="verification_token"
-                rules={[{ required: true, min: 16, message: '请输入至少 16 位验证 Token' }]}
+                label="6 位邮箱验证码"
+                name="code"
+                rules={[
+                  { required: true, message: '请输入 6 位数字验证码' },
+                  { pattern: /^\d{6}$/, message: '验证码为 6 位数字' },
+                ]}
               >
-                <Input prefix={<KeyOutlined />} placeholder="粘贴验证邮件链接中的 token 参数" />
+                <Input
+                  prefix={<KeyOutlined />}
+                  maxLength={6}
+                  placeholder="请输入邮件中的 6 位数字验证码"
+                />
               </Form.Item>
               <Button
                 type="primary"
                 htmlType="submit"
                 block
+                size="large"
                 icon={<CheckCircleOutlined />}
                 loading={verifyManualLoading}
               >
@@ -445,12 +429,6 @@ export function AuthPage({ initialMode = 'login' }: AuthPageProps) {
                 label: '邮箱注册',
                 children: (
                   <Form layout="vertical" onFinish={handleRegister}>
-                    <Alert
-                      type="info"
-                      showIcon
-                      style={{ marginBottom: 14 }}
-                      message="P-01 决策：注册后处于待激活态，须完成邮箱验证才可使用数据集与问数。"
-                    />
                     <Form.Item
                       label="注册邮箱"
                       name="email"
@@ -500,7 +478,7 @@ export function AuthPage({ initialMode = 'login' }: AuthPageProps) {
                       size="large"
                       loading={registerLoading}
                     >
-                      注册并发送激活邮件
+                      注册并发送验证码
                     </Button>
                   </Form>
                 ),
@@ -512,7 +490,7 @@ export function AuthPage({ initialMode = 'login' }: AuthPageProps) {
                   resetStep === 'request' ? (
                     <Form layout="vertical" onFinish={handleForgotPassword}>
                       <Form.Item
-                        label="已验证账号邮箱"
+                        label="已激活账号邮箱"
                         name="email"
                         rules={[{ required: true, type: 'email', message: '请输入合法邮箱' }]}
                       >
@@ -523,33 +501,45 @@ export function AuthPage({ initialMode = 'login' }: AuthPageProps) {
                           type="primary"
                           htmlType="submit"
                           block
+                          size="large"
                           loading={forgotLoading}
                         >
-                          发送重置密码邮件
+                          发送重置验证码
                         </Button>
                         <Button
                           type="link"
                           block
                           onClick={() => setResetStep('confirm')}
                         >
-                          已有重置 Token？直接填写新密码
+                          已收到验证码？直接重置密码
                         </Button>
                       </Space>
                     </Form>
                   ) : (
                     <Form form={resetForm} layout="vertical" onFinish={handleResetPassword}>
-                      <Alert
-                        type="warning"
-                        showIcon
-                        style={{ marginBottom: 14 }}
-                        message="重置密码后，所有设备上的历史 Refresh 会话将立即撤销（AC-43）。"
-                      />
                       <Form.Item
-                        label="一次性重置 Token"
-                        name="reset_token"
-                        rules={[{ required: true, min: 16, message: '请输入重置邮件中的 Token' }]}
+                        label="账号邮箱"
+                        name="email"
+                        rules={[
+                          { required: true, message: '请输入账号邮箱' },
+                          { type: 'email', message: '请输入合法邮箱' },
+                        ]}
                       >
-                        <Input prefix={<KeyOutlined />} placeholder="粘贴重置邮件中的 token" />
+                        <Input prefix={<MailOutlined />} placeholder="name@company.com" />
+                      </Form.Item>
+                      <Form.Item
+                        label="6 位邮箱验证码"
+                        name="code"
+                        rules={[
+                          { required: true, message: '请输入 6 位数字验证码' },
+                          { pattern: /^\d{6}$/, message: '验证码为 6 位数字' },
+                        ]}
+                      >
+                        <Input
+                          prefix={<KeyOutlined />}
+                          maxLength={6}
+                          placeholder="请输入邮件中的 6 位数字验证码"
+                        />
                       </Form.Item>
                       <Form.Item
                         label="新密码（至少 8 位，需含字母和数字）"
@@ -570,6 +560,7 @@ export function AuthPage({ initialMode = 'login' }: AuthPageProps) {
                           type="primary"
                           htmlType="submit"
                           block
+                          size="large"
                           loading={resetLoading}
                         >
                           确认重置密码
@@ -579,7 +570,7 @@ export function AuthPage({ initialMode = 'login' }: AuthPageProps) {
                           block
                           onClick={() => setResetStep('request')}
                         >
-                          重新发送重置邮件
+                          重新获取验证码
                         </Button>
                       </Space>
                     </Form>

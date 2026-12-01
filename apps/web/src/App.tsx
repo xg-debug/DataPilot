@@ -86,7 +86,29 @@ export function App() {
           token: {
             colorPrimary: '#2563EB',
             borderRadius: 8,
-            colorBgLayout: '#F6F8FB',
+            colorBgLayout: '#F7F8FA',
+            colorBorder: '#E5E7EB',
+            colorBorderSecondary: '#E5E7EB',
+            colorText: '#111827',
+            colorTextSecondary: '#4B5563',
+            fontSize: 13.5,
+          },
+          components: {
+            Card: {
+              paddingLG: 20,
+            },
+            Button: {
+              borderRadius: 8,
+              controlHeight: 34,
+            },
+            Segmented: {
+              itemSelectedBg: '#FFFFFF',
+              trackBg: '#F3F4F6',
+            },
+            Layout: {
+              headerBg: '#FFFFFF',
+              siderBg: '#FFFFFF',
+            },
           },
         }}
       >

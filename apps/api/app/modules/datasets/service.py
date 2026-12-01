@@ -942,6 +942,76 @@ def delete_dataset(
         for fld in fields:
             fld.is_active = False
 
+    # Disable semantic assets synchronously to stop Few-shot retrieval & planning (P5-04 / AC-32)
+    from app.modules.analysis.models import SavedAnalysis
+    from app.modules.query.models import ExportJob, QueryExecution, QueryResult, QuerySession
+    from app.modules.semantics.models import (
+        MetricDefinition,
+        SemanticTerm,
+        SqlExample,
+        TableRelation,
+    )
+
+    for model_cls in (SqlExample, MetricDefinition, SemanticTerm, TableRelation):
+        rows = db.scalars(select(model_cls).where(model_cls.dataset_id == dataset.id)).all()
+        for item in rows:
+            item.status = "DISABLED"
+
+    # Scrub cached result rows, MinIO exports/results, and execution SQL/bind params
+    ds_results = db.scalars(select(QueryResult).where(QueryResult.dataset_id == dataset.id)).all()
+    for r in ds_results:
+        if r.result_location:
+            try:
+                storage.delete_object(r.result_location)
+            except StorageObjectNotFoundError:
+                pass
+        r.result_location = None
+        r.preview_rows_json = []
+
+    ds_exports = db.scalars(select(ExportJob).where(ExportJob.dataset_id == dataset.id)).all()
+    for ej in ds_exports:
+        if ej.file_object_key:
+            try:
+                storage.delete_object(ej.file_object_key)
+            except StorageObjectNotFoundError:
+                pass
+        ej.file_object_key = None
+        ej.status = "DELETED"
+
+    ds_sessions = db.scalars(
+        select(QuerySession).where(
+            QuerySession.dataset_id == dataset.id,
+            QuerySession.deleted_at.is_(None),
+        )
+    ).all()
+    ds_session_ids = [s.id for s in ds_sessions]
+    for s in ds_sessions:
+        s.deleted_at = now
+
+    if ds_session_ids:
+        from app.modules.query.models import QueryAttempt
+
+        ds_execs = db.scalars(
+            select(QueryExecution)
+            .join(QueryAttempt, QueryExecution.attempt_id == QueryAttempt.id)
+            .where(QueryAttempt.session_id.in_(ds_session_ids))
+        ).all()
+        for ex in ds_execs:
+            ex.bind_params_ciphertext = None
+            ex.sql_redacted = "[CLEARED_ON_DATASET_DELETE]"
+
+    # Keep non-sensitive SavedAnalysis definitions, clear snapshots, mark DATASET_DELETED (AC-32)
+    ds_analyses = db.scalars(
+        select(SavedAnalysis).where(
+            SavedAnalysis.dataset_id == dataset.id,
+            SavedAnalysis.status != "DELETED",
+        )
+    ).all()
+    for an in ds_analyses:
+        an.latest_result_id = None
+        an.latest_snapshot_json = None
+        an.status = "DATASET_DELETED"
+
     # Clear datasource reference without deleting Datasource (P-09 / AC-57)
     preserved_datasource_id = str(dataset.datasource_id) if dataset.datasource_id else None
     dataset.datasource_id = None

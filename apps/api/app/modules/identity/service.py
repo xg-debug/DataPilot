@@ -1,9 +1,9 @@
 from __future__ import annotations
 
+import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple
-from urllib.parse import quote
 
 from fastapi import status
 from sqlalchemy import select, update
@@ -45,6 +45,14 @@ def to_user_public(user: AppUser) -> UserPublic:
     )
 
 
+def _generate_verification_code() -> str:
+    return f"{secrets.randbelow(1_000_000):06d}"
+
+
+def _hash_email_code(purpose: str, user_id: uuid.UUID, code: str) -> str:
+    return hash_token(f"{purpose}:{user_id}:{code.strip()}")
+
+
 def _issue_email_token(
     db: Session,
     user_id: uuid.UUID,
@@ -52,7 +60,7 @@ def _issue_email_token(
     expire_minutes: int,
     now: datetime,
 ) -> str:
-    raw_token = generate_opaque_token(32)
+    code = _generate_verification_code()
     db.execute(
         update(AuthEmailToken)
         .where(
@@ -64,12 +72,12 @@ def _issue_email_token(
     )
     record = AuthEmailToken(
         user_id=user_id,
-        token_hash=hash_token(raw_token),
+        token_hash=_hash_email_code(purpose, user_id, code),
         purpose=purpose,
         expires_at=now + timedelta(minutes=expire_minutes),
     )
     db.add(record)
-    return raw_token
+    return code
 
 
 def register_user(
@@ -79,7 +87,7 @@ def register_user(
     email: str,
     password: str,
 ) -> AppUser:
-    """Register a PENDING_EMAIL user, store hashed verify token, and dispatch verification mail."""
+    """Register a PENDING_EMAIL user, store hashed verification code, and dispatch verification mail."""
     normalized_email = normalize_email(email)
     validate_password_strength(password)
 
@@ -87,7 +95,7 @@ def register_user(
     if existing is not None:
         raise AppError(
             code=ErrorCode.EMAIL_ALREADY_EXISTS,
-            message="该邮箱已注册，请直接登录或重新发送验证邮件。",
+            message="该邮箱已注册，请直接登录或重新发送验证码。",
             status_code=status.HTTP_409_CONFLICT,
         )
 
@@ -104,11 +112,11 @@ def register_user(
         db.rollback()
         raise AppError(
             code=ErrorCode.EMAIL_ALREADY_EXISTS,
-            message="该邮箱已注册，请直接登录或重新发送验证邮件。",
+            message="该邮箱已注册，请直接登录或重新发送验证码。",
             status_code=status.HTTP_409_CONFLICT,
         ) from exc
 
-    raw_token = _issue_email_token(
+    code = _issue_email_token(
         db=db,
         user_id=user.id,
         purpose=PURPOSE_VERIFY_EMAIL,
@@ -118,10 +126,9 @@ def register_user(
     db.commit()
     db.refresh(user)
 
-    verify_url = f"{settings.frontend_base_url.rstrip('/')}/auth/verify-email?token={quote(raw_token)}"
     message = build_verification_email(
         to_email=user.email,
-        verify_url=verify_url,
+        code=code,
         expire_minutes=settings.email_verify_token_expire_minutes,
     )
     try:
@@ -130,7 +137,7 @@ def register_user(
         # Never activate account when mail delivery fails (SDD §11.1)
         raise AppError(
             code=ErrorCode.EMAIL_DELIVERY_FAILED,
-            message="账号已创建但验证邮件发送失败，请稍后使用“重新发送验证邮件”。",
+            message="账号已创建但验证码发送失败，请稍后使用“重新发送验证码”。",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             details={"retryable": True, "user_status": user.status},
         ) from exc
@@ -138,33 +145,35 @@ def register_user(
     return user
 
 
-def verify_email_token(db: Session, raw_token: str) -> AppUser:
-    """Verify one-time email token and transition PENDING_EMAIL -> ACTIVE (AC-42)."""
-    token_hash_val = hash_token(raw_token.strip())
-    token_row = db.scalar(
-        select(AuthEmailToken).where(AuthEmailToken.token_hash == token_hash_val)
-    )
+def verify_email_code(db: Session, email: str, code: str) -> AppUser:
+    """Verify one-time 6-digit email code and transition PENDING_EMAIL -> ACTIVE (AC-42)."""
+    normalized_email = normalize_email(email)
+    user = db.scalar(select(AppUser).where(AppUser.email == normalized_email))
     now = datetime.now(timezone.utc)
 
+    token_row = None
+    if user is not None:
+        code_hash = _hash_email_code(PURPOSE_VERIFY_EMAIL, user.id, code)
+        token_row = db.scalar(
+            select(AuthEmailToken).where(
+                AuthEmailToken.user_id == user.id,
+                AuthEmailToken.token_hash == code_hash,
+            )
+        )
+
     if (
-        token_row is None
+        user is None
+        or token_row is None
         or token_row.purpose != PURPOSE_VERIFY_EMAIL
         or token_row.consumed_at is not None
         or ensure_utc(token_row.expires_at) <= now
     ):
         raise AppError(
             code=ErrorCode.INVALID_VERIFICATION_TOKEN,
-            message="邮箱验证链接无效、已使用或已过期，请重新发送验证邮件。",
+            message="邮箱验证码无效、已使用或已过期，请重新发送验证码。",
             status_code=status.HTTP_400_BAD_REQUEST,
         )
 
-    user = db.scalar(select(AppUser).where(AppUser.id == token_row.user_id))
-    if user is None:
-        raise AppError(
-            code=ErrorCode.INVALID_VERIFICATION_TOKEN,
-            message="邮箱验证链接无效或已失效。",
-            status_code=status.HTTP_400_BAD_REQUEST,
-        )
     if user.status == UserStatus.DISABLED.value:
         raise AppError(
             code=ErrorCode.ACCOUNT_DISABLED,
@@ -184,7 +193,7 @@ def verify_email_token(db: Session, raw_token: str) -> AppUser:
         db.rollback()
         raise AppError(
             code=ErrorCode.INVALID_VERIFICATION_TOKEN,
-            message="邮箱验证链接已被使用，请勿重复提交。",
+            message="邮箱验证码已被使用，请勿重复提交。",
             status_code=status.HTTP_400_BAD_REQUEST,
         )
 
@@ -218,7 +227,7 @@ def resend_verification_email(
         return
 
     now = datetime.now(timezone.utc)
-    raw_token = _issue_email_token(
+    code = _issue_email_token(
         db=db,
         user_id=user.id,
         purpose=PURPOSE_VERIFY_EMAIL,
@@ -227,10 +236,9 @@ def resend_verification_email(
     )
     db.commit()
 
-    verify_url = f"{settings.frontend_base_url.rstrip('/')}/auth/verify-email?token={quote(raw_token)}"
     message = build_verification_email(
         to_email=user.email,
-        verify_url=verify_url,
+        code=code,
         expire_minutes=settings.email_verify_token_expire_minutes,
     )
     try:
@@ -238,7 +246,7 @@ def resend_verification_email(
     except MailDeliveryError as exc:
         raise AppError(
             code=ErrorCode.EMAIL_DELIVERY_FAILED,
-            message="验证邮件发送失败，请稍后重试。",
+            message="验证码邮件发送失败，请稍后重试。",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             details={"retryable": True},
         ) from exc
@@ -265,7 +273,7 @@ def login_user(
     if user.status == UserStatus.PENDING_EMAIL.value or user.email_verified_at is None:
         raise AppError(
             code=ErrorCode.ACCOUNT_EMAIL_UNVERIFIED,
-            message="账号尚未完成邮箱验证，请先点击邮件中的激活链接后再登录。",
+            message="账号尚未完成邮箱验证，请先输入邮箱验证码激活后再登录。",
             status_code=status.HTTP_403_FORBIDDEN,
             details={"user_status": UserStatus.PENDING_EMAIL.value},
         )
@@ -421,14 +429,14 @@ def request_password_reset(
     settings: Settings,
     email: str,
 ) -> None:
-    """Issue RESET_PASSWORD token for ACTIVE accounts with anti-enumeration behavior."""
+    """Issue RESET_PASSWORD 6-digit code for ACTIVE accounts with anti-enumeration behavior."""
     normalized_email = normalize_email(email)
     user = db.scalar(select(AppUser).where(AppUser.email == normalized_email))
     if user is None or user.status != UserStatus.ACTIVE.value:
         return
 
     now = datetime.now(timezone.utc)
-    raw_token = _issue_email_token(
+    code = _issue_email_token(
         db=db,
         user_id=user.id,
         purpose=PURPOSE_RESET_PASSWORD,
@@ -437,10 +445,9 @@ def request_password_reset(
     )
     db.commit()
 
-    reset_url = f"{settings.frontend_base_url.rstrip('/')}/auth/reset-password?token={quote(raw_token)}"
     message = build_password_reset_email(
         to_email=user.email,
-        reset_url=reset_url,
+        code=code,
         expire_minutes=settings.password_reset_token_expire_minutes,
     )
     try:
@@ -448,38 +455,49 @@ def request_password_reset(
     except MailDeliveryError as exc:
         raise AppError(
             code=ErrorCode.EMAIL_DELIVERY_FAILED,
-            message="重置密码邮件发送失败，请稍后重试。",
+            message="重置密码验证码发送失败，请稍后重试。",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             details={"retryable": True},
         ) from exc
 
 
-def reset_password_with_token(
+def reset_password_with_code(
     db: Session,
-    raw_token: str,
+    email: str,
+    code: str,
     new_password: str,
 ) -> int:
-    """Reset password via one-time RESET_PASSWORD token and revoke all refresh sessions (AC-43)."""
+    """Reset password via one-time 6-digit RESET_PASSWORD code and revoke all refresh sessions (AC-43)."""
     validate_password_strength(new_password)
 
+    normalized_email = normalize_email(email)
     now = datetime.now(timezone.utc)
-    token_row = db.scalar(
-        select(AuthEmailToken).where(AuthEmailToken.token_hash == hash_token(raw_token.strip()))
-    )
+    user = db.scalar(select(AppUser).where(AppUser.email == normalized_email))
+
+    token_row = None
+    if user is not None:
+        code_hash = _hash_email_code(PURPOSE_RESET_PASSWORD, user.id, code)
+        token_row = db.scalar(
+            select(AuthEmailToken).where(
+                AuthEmailToken.user_id == user.id,
+                AuthEmailToken.token_hash == code_hash,
+            )
+        )
+
     if (
-        token_row is None
+        user is None
+        or token_row is None
         or token_row.purpose != PURPOSE_RESET_PASSWORD
         or token_row.consumed_at is not None
         or ensure_utc(token_row.expires_at) <= now
     ):
         raise AppError(
             code=ErrorCode.INVALID_VERIFICATION_TOKEN,
-            message="密码重置链接无效、已使用或已过期，请重新发起找回密码。",
+            message="密码重置验证码无效、已使用或已过期，请重新获取验证码。",
             status_code=status.HTTP_400_BAD_REQUEST,
         )
 
-    user = db.scalar(select(AppUser).where(AppUser.id == token_row.user_id))
-    if user is None or user.status != UserStatus.ACTIVE.value:
+    if user.status != UserStatus.ACTIVE.value:
         raise AppError(
             code=ErrorCode.INVALID_VERIFICATION_TOKEN,
             message="该账号当前不可重置密码。",
@@ -498,7 +516,7 @@ def reset_password_with_token(
         db.rollback()
         raise AppError(
             code=ErrorCode.INVALID_VERIFICATION_TOKEN,
-            message="密码重置凭证已被消费，请重新申请。",
+            message="密码重置验证码已被使用，请重新申请。",
             status_code=status.HTTP_400_BAD_REQUEST,
         )
 

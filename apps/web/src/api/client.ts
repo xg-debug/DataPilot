@@ -45,6 +45,14 @@ export function configureAuthClient(nextBridge: AuthClientBridge): void {
   bridge = nextBridge;
 }
 
+export function getAuthAccessToken(): string | null {
+  return bridge.getAccessToken();
+}
+
+export function refreshAuthAccessToken(): Promise<string | null> {
+  return bridge.refreshAccessToken();
+}
+
 const AUTH_NO_REFRESH_PATHS = new Set([
   '/auth/login',
   '/auth/refresh',
@@ -131,4 +139,65 @@ export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): 
     return undefined as T;
   }
   return (await response.json()) as T;
+}
+
+function parseContentDispositionFilename(header: string | null): string | null {
+  if (!header) return null;
+  const utf8Match = /filename\*=UTF-8''([^;]+)/i.exec(header);
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim());
+    } catch {
+      return utf8Match[1].trim();
+    }
+  }
+  const basicMatch = /filename="([^"]+)"/i.exec(header) || /filename=([^;]+)/i.exec(header);
+  return basicMatch?.[1]?.trim() || null;
+}
+
+export async function downloadAuthenticatedFile(
+  downloadUrl: string,
+  fallbackFilename: string
+): Promise<void> {
+  const resolvedPath = normalizeApiPath(downloadUrl);
+  const execute = async (tokenOverride?: string | null): Promise<Response> => {
+    const headers = new Headers();
+    const token = tokenOverride !== undefined ? tokenOverride : bridge.getAccessToken();
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+    return fetch(resolvedPath, {
+      method: 'GET',
+      credentials: 'include',
+      headers,
+    });
+  };
+
+  let response = await execute();
+  if (response.status === 401) {
+    const newToken = await bridge.refreshAccessToken();
+    if (newToken) {
+      response = await execute(newToken);
+    } else {
+      bridge.onSessionExpired();
+      throw await parseErrorResponse(response);
+    }
+  }
+
+  if (!response.ok) {
+    throw await parseErrorResponse(response);
+  }
+
+  const blob = await response.blob();
+  const filename =
+    parseContentDispositionFilename(response.headers.get('Content-Disposition')) ||
+    fallbackFilename;
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(objectUrl);
 }

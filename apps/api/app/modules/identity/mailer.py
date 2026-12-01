@@ -58,9 +58,10 @@ class SmtpMailSender:
         msg.add_alternative(message.html_body, subtype="html")
 
         try:
-            with smtplib.SMTP(self.host, self.port, timeout=self.timeout) as server:
+            smtp_cls = smtplib.SMTP_SSL if self.port == 465 else smtplib.SMTP
+            with smtp_cls(self.host, self.port, timeout=self.timeout) as server:
                 server.ehlo()
-                if self.use_tls:
+                if self.port != 465 and self.use_tls:
                     server.starttls()
                     server.ehlo()
                 if self.username:
@@ -99,23 +100,23 @@ class InMemoryMailSender:
 
 def build_verification_email(
     to_email: str,
-    verify_url: str,
+    code: str,
     expire_minutes: int,
 ) -> MailMessage:
     escaped_email = html.escape(to_email)
-    escaped_url = html.escape(verify_url)
-    subject = "DataPilot · 请激活您的工作台账号"
+    escaped_code = html.escape(code)
+    subject = "DataPilot · 账号激活验证码"
     text_body = (
         f"您好 {to_email}：\n\n"
-        f"请点击以下一次性链接完成邮箱验证并激活您的 DataPilot 账号（{expire_minutes} 分钟内有效）：\n"
-        f"{verify_url}\n\n"
-        "安全提示：该链接仅可使用一次。如果并非您本人操作，请忽略此邮件。"
+        f"您的账号激活验证码为：{code}\n"
+        f"请在 {expire_minutes} 分钟内于登录/注册页面输入该 6 位数字验证码完成激活。\n\n"
+        "安全提示：该验证码仅限一次使用。如果并非您本人操作，请忽略此邮件。"
     )
     html_body = (
         f"<p>您好 <strong>{escaped_email}</strong>：</p>"
-        f"<p>请点击下方按钮或链接完成邮箱验证并激活您的 DataPilot 账号（有效期 {expire_minutes} 分钟）：</p>"
-        f"<p><a href=\"{escaped_url}\">立即激活 DataPilot 账号</a></p>"
-        f"<p style=\"color:#64748b;font-size:12px\">链接仅可使用一次；若非本人操作请忽略。</p>"
+        f"<p>您正在激活 DataPilot 账号，您的 6 位数字验证码为（有效期 {expire_minutes} 分钟）：</p>"
+        f"<div style=\"font-size:28px;font-weight:700;letter-spacing:6px;color:#2563EB;margin:16px 0;\">{escaped_code}</div>"
+        f"<p style=\"color:#64748b;font-size:12px\">验证码仅可使用一次；若非本人操作请忽略此邮件。</p>"
     )
     return MailMessage(
         to_email=to_email,
@@ -127,23 +128,23 @@ def build_verification_email(
 
 def build_password_reset_email(
     to_email: str,
-    reset_url: str,
+    code: str,
     expire_minutes: int,
 ) -> MailMessage:
     escaped_email = html.escape(to_email)
-    escaped_url = html.escape(reset_url)
-    subject = "DataPilot · 账号密码重置通知"
+    escaped_code = html.escape(code)
+    subject = "DataPilot · 密码重置验证码"
     text_body = (
         f"您好 {to_email}：\n\n"
-        f"我们收到了您的密码重置请求。请点击以下一次性链接设置新密码（{expire_minutes} 分钟内有效）：\n"
-        f"{reset_url}\n\n"
-        "安全提示：重置密码成功后，您所有设备上既有的登录会话将被自动撤销。"
+        f"我们收到了您的密码重置请求，您的验证码为：{code}\n"
+        f"请在 {expire_minutes} 分钟内输入该 6 位数字验证码并设置新密码。\n\n"
+        "安全提示：重置密码成功后，您所有设备上原有的登录状态将自动注销。"
     )
     html_body = (
         f"<p>您好 <strong>{escaped_email}</strong>：</p>"
-        f"<p>请点击下方链接重置您的 DataPilot 登录密码（有效期 {expire_minutes} 分钟）：</p>"
-        f"<p><a href=\"{escaped_url}\">重置密码</a></p>"
-        f"<p style=\"color:#64748b;font-size:12px\">重置成功后，所有既有 Refresh 登录会话将立即撤销。若非本人操作请忽略。</p>"
+        f"<p>您正在重置 DataPilot 登录密码，您的 6 位数字验证码为（有效期 {expire_minutes} 分钟）：</p>"
+        f"<div style=\"font-size:28px;font-weight:700;letter-spacing:6px;color:#2563EB;margin:16px 0;\">{escaped_code}</div>"
+        f"<p style=\"color:#64748b;font-size:12px\">重置成功后，所有设备上已登录状态将立即失效。若非本人操作请忽略。</p>"
     )
     return MailMessage(
         to_email=to_email,
