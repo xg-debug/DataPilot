@@ -1,14 +1,14 @@
-# DataPilot V1.0 · 产品决策冻结与文档升级包
+# DataPilot · 产品与技术基线文档包（V1.0 / V1.5）
 
-**2026-11-21 | 状态：产品需求决策已确认，研发实施准备就绪；非功能上线报告。**
+**2026-11-21（V1.0 冻结）｜2026-12-02（V1.5 演进基线更新）｜状态：V1.0 Phase 1～5 已落地，V1.5 需求与架构设计就绪。**
 
 ## 推荐阅读顺序
 
-1. `DataPilot_决策冻结记录_D01-D13_P01-P10.md`：完整的 D-01～D-13、P-01～P-10 已确认决策和冲突消解。
-2. `DataPilot_PRD_v1.4_产品需求文档.docx` / `.md`：按“背景—目标—描述—明细—指标”五章结构组织的完整产品规则及 AC-01～AC-58。
-3. `DataPilot_SDD_v1.2_软件设计文档.docx` / `.md`：数据模型、API、任务、SQL 生成、安全、数据版本、一致性与迁移说明。
-4. `DataPilot_验收矩阵_AC01-AC58.md`：可继续转为研发和 QA 测试任务的验收用例。
-5. `DataPilot_开发Backlog_V1.1.md`：Phase 1～6 的工作分解、依赖和 DoD。
+1. `DataPilot_决策冻结记录_D01-D13_P01-P10.md`：完整的 D-01～D-13、P-01～P-10 以及 V1.5 扩展决策 D-14～D-17 和冲突消解。
+2. `DataPilot_PRD_v1.5_产品需求文档.md`（当前基线；V1.0 归档见 `DataPilot_PRD_v1.4_产品需求文档.docx` / `.md`）：五章结构组织的完整产品规则（FR-01～FR-13）、阿里云百炼分层模型及 AC-01～AC-68 范围。
+3. `DataPilot_SDD_v1.3_软件设计文档.md`（当前基线；V1.0 归档见 `DataPilot_SDD_v1.2_软件设计文档.docx` / `.md`）：多 Agent 协同、混合检索、`QueryTrace`、LMDI/Shapley 归因引擎、受限 Python 沙箱、6D 评测与迁移 `0006_v15_agent_attribution` 设计。
+4. `DataPilot_验收矩阵_AC01-AC68.md`（V1.0 归档见 `DataPilot_验收矩阵_AC01-AC58.md`）：可转为研发、安全对抗和 6D 评测自动化任务的验收用例。
+5. `DataPilot_开发Backlog_V1.2.md`（V1.0 归档见 `DataPilot_开发Backlog_V1.1.md`）：Phase 1～7 的工作分解、依赖和 DoD。
 
 ## 本次核心更新
 

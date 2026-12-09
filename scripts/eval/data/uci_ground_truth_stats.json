@@ -1,0 +1,627 @@
+{
+  "source": {
+    "dataset": "UCI Machine Learning Repository — Online Retail (00352)",
+    "license": "CC BY 4.0",
+    "url": "https://archive.ics.uci.edu/ml/machine-learning-databases/00352/Online%20Retail.xlsx",
+    "raw_rows_read": 541909,
+    "rows_kept_complete_12m": 516384,
+    "rows_skipped_partial_2011_12": 25525,
+    "completed_line_rows": 504993,
+    "cancelled_line_rows": 11391,
+    "monthly_country_rows": 439,
+    "top_products_tracked": 50,
+    "top_customers_tracked": 200
+  },
+  "totals": {
+    "completed_total_gmv": 10027891.86,
+    "unfiltered_total_gmv_with_cancelled": 10741703.8,
+    "cancelled_total_gmv": 713811.94,
+    "completed_regions": {
+      "UK": 8432599.99,
+      "Europe": 1356494.39,
+      "Overseas": 238797.48
+    }
+  },
+  "monthly_completed": {
+    "2010-12": {
+      "orders": 1559.0,
+      "total_quantity": 359239.0,
+      "gmv": 823746.14,
+      "buyers": 886.0,
+      "items_per_order": 230.429121,
+      "unit_price": 2.293031
+    },
+    "2011-01": {
+      "orders": 1086.0,
+      "total_quantity": 387785.0,
+      "gmv": 691364.56,
+      "buyers": 741.0,
+      "items_per_order": 357.076427,
+      "unit_price": 1.782855
+    },
+    "2011-02": {
+      "orders": 1100.0,
+      "total_quantity": 283555.0,
+      "gmv": 523631.89,
+      "buyers": 759.0,
+      "items_per_order": 257.777273,
+      "unit_price": 1.846668
+    },
+    "2011-03": {
+      "orders": 1454.0,
+      "total_quantity": 377526.0,
+      "gmv": 717639.36,
+      "buyers": 974.0,
+      "items_per_order": 259.646492,
+      "unit_price": 1.9009
+    },
+    "2011-04": {
+      "orders": 1246.0,
+      "total_quantity": 308815.0,
+      "gmv": 537808.62,
+      "buyers": 856.0,
+      "items_per_order": 247.845104,
+      "unit_price": 1.741524
+    },
+    "2011-05": {
+      "orders": 1681.0,
+      "total_quantity": 395738.0,
+      "gmv": 770536.02,
+      "buyers": 1056.0,
+      "items_per_order": 235.418203,
+      "unit_price": 1.947086
+    },
+    "2011-06": {
+      "orders": 1533.0,
+      "total_quantity": 389213.0,
+      "gmv": 761739.9,
+      "buyers": 991.0,
+      "items_per_order": 253.889759,
+      "unit_price": 1.957129
+    },
+    "2011-07": {
+      "orders": 1475.0,
+      "total_quantity": 401759.0,
+      "gmv": 719221.19,
+      "buyers": 949.0,
+      "items_per_order": 272.378983,
+      "unit_price": 1.790181
+    },
+    "2011-08": {
+      "orders": 1361.0,
+      "total_quantity": 421770.0,
+      "gmv": 759138.38,
+      "buyers": 935.0,
+      "items_per_order": 309.897134,
+      "unit_price": 1.799887
+    },
+    "2011-09": {
+      "orders": 1837.0,
+      "total_quantity": 570820.0,
+      "gmv": 1058590.17,
+      "buyers": 1267.0,
+      "items_per_order": 310.734894,
+      "unit_price": 1.854508
+    },
+    "2011-10": {
+      "orders": 2040.0,
+      "total_quantity": 623401.0,
+      "gmv": 1154979.3,
+      "buyers": 1365.0,
+      "items_per_order": 305.588725,
+      "unit_price": 1.852707
+    },
+    "2011-11": {
+      "orders": 2769.0,
+      "total_quantity": 754507.0,
+      "gmv": 1509496.33,
+      "buyers": 1664.0,
+      "items_per_order": 272.483568,
+      "unit_price": 2.000639
+    }
+  },
+  "mom_transitions": [
+    {
+      "base_month": "2010-12",
+      "curr_month": "2011-01",
+      "base_gmv": 823746.14,
+      "curr_gmv": 691364.56,
+      "delta": -132381.58,
+      "delta_pct": -16.07,
+      "method": "LMDI",
+      "contributions": {
+        "orders": -273190.71,
+        "items_per_order": 330968.08,
+        "unit_price": -190158.95
+      },
+      "primary_factor": "items_per_order",
+      "top_country_deltas": [
+        {
+          "country": "United Kingdom",
+          "base_gmv": 748268.98,
+          "curr_gmv": 561289.98,
+          "delta": -186979.0
+        },
+        {
+          "country": "Netherlands",
+          "base_gmv": 8784.48,
+          "curr_gmv": 26611.16,
+          "delta": 17826.68
+        },
+        {
+          "country": "EIRE",
+          "base_gmv": 10033.26,
+          "curr_gmv": 21904.19,
+          "delta": 11870.93
+        }
+      ]
+    },
+    {
+      "base_month": "2011-01",
+      "curr_month": "2011-02",
+      "base_gmv": 691364.56,
+      "curr_gmv": 523631.89,
+      "delta": -167732.67,
+      "delta_pct": -24.26,
+      "method": "LMDI",
+      "contributions": {
+        "orders": 7731.73,
+        "items_per_order": -196691.65,
+        "unit_price": 21227.25
+      },
+      "primary_factor": "items_per_order",
+      "top_country_deltas": [
+        {
+          "country": "United Kingdom",
+          "base_gmv": 561289.98,
+          "curr_gmv": 430027.95,
+          "delta": -131262.03
+        },
+        {
+          "country": "EIRE",
+          "base_gmv": 21904.19,
+          "curr_gmv": 12248.74,
+          "delta": -9655.45
+        },
+        {
+          "country": "France",
+          "base_gmv": 17740.12,
+          "curr_gmv": 8515.96,
+          "delta": -9224.16
+        }
+      ]
+    },
+    {
+      "base_month": "2011-02",
+      "curr_month": "2011-03",
+      "base_gmv": 523631.89,
+      "curr_gmv": 717639.36,
+      "delta": 194007.47,
+      "delta_pct": 37.05,
+      "method": "LMDI",
+      "contributions": {
+        "orders": 171743.07,
+        "items_per_order": 4447.42,
+        "unit_price": 17816.98
+      },
+      "primary_factor": "orders",
+      "top_country_deltas": [
+        {
+          "country": "United Kingdom",
+          "base_gmv": 430027.95,
+          "curr_gmv": 586230.28,
+          "delta": 156202.33
+        },
+        {
+          "country": "EIRE",
+          "base_gmv": 12248.74,
+          "curr_gmv": 22197.51,
+          "delta": 9948.77
+        },
+        {
+          "country": "France",
+          "base_gmv": 8515.96,
+          "curr_gmv": 14589.55,
+          "delta": 6073.59
+        }
+      ]
+    },
+    {
+      "base_month": "2011-03",
+      "curr_month": "2011-04",
+      "base_gmv": 717639.36,
+      "curr_gmv": 537808.62,
+      "delta": -179830.74,
+      "delta_pct": -25.06,
+      "method": "LMDI",
+      "contributions": {
+        "orders": -96241.56,
+        "items_per_order": -28999.08,
+        "unit_price": -54590.1
+      },
+      "primary_factor": "orders",
+      "top_country_deltas": [
+        {
+          "country": "United Kingdom",
+          "base_gmv": 586230.28,
+          "curr_gmv": 476517.76,
+          "delta": -109712.52
+        },
+        {
+          "country": "Netherlands",
+          "base_gmv": 22416.49,
+          "curr_gmv": 2976.56,
+          "delta": -19439.93
+        },
+        {
+          "country": "Australia",
+          "base_gmv": 17223.99,
+          "curr_gmv": 771.6,
+          "delta": -16452.39
+        }
+      ]
+    },
+    {
+      "base_month": "2011-04",
+      "curr_month": "2011-05",
+      "base_gmv": 537808.62,
+      "curr_gmv": 770536.02,
+      "delta": 232727.4,
+      "delta_pct": 43.27,
+      "method": "LMDI",
+      "contributions": {
+        "orders": 193808.38,
+        "items_per_order": -33292.96,
+        "unit_price": 72211.98
+      },
+      "primary_factor": "orders",
+      "top_country_deltas": [
+        {
+          "country": "United Kingdom",
+          "base_gmv": 476517.76,
+          "curr_gmv": 639314.36,
+          "delta": 162796.6
+        },
+        {
+          "country": "Netherlands",
+          "base_gmv": 2976.56,
+          "curr_gmv": 29185.88,
+          "delta": 26209.32
+        },
+        {
+          "country": "Germany",
+          "base_gmv": 12315.54,
+          "curr_gmv": 25751.2,
+          "delta": 13435.66
+        }
+      ]
+    },
+    {
+      "base_month": "2011-05",
+      "curr_month": "2011-06",
+      "base_gmv": 770536.02,
+      "curr_gmv": 761739.9,
+      "delta": -8796.12,
+      "delta_pct": -1.14,
+      "method": "LMDI",
+      "contributions": {
+        "orders": -70608.23,
+        "items_per_order": 57870.84,
+        "unit_price": 3941.26
+      },
+      "primary_factor": "orders",
+      "top_country_deltas": [
+        {
+          "country": "United Kingdom",
+          "base_gmv": 639314.36,
+          "curr_gmv": 619510.67,
+          "delta": -19803.69
+        },
+        {
+          "country": "Germany",
+          "base_gmv": 25751.2,
+          "curr_gmv": 13274.1,
+          "delta": -12477.1
+        },
+        {
+          "country": "Australia",
+          "base_gmv": 13638.41,
+          "curr_gmv": 25187.77,
+          "delta": 11549.36
+        }
+      ]
+    },
+    {
+      "base_month": "2011-06",
+      "curr_month": "2011-07",
+      "base_gmv": 761739.9,
+      "curr_gmv": 719221.19,
+      "delta": -42518.71,
+      "delta_pct": -5.58,
+      "method": "LMDI",
+      "contributions": {
+        "orders": -28551.46,
+        "items_per_order": 52037.23,
+        "unit_price": -66004.48
+      },
+      "primary_factor": "unit_price",
+      "top_country_deltas": [
+        {
+          "country": "Netherlands",
+          "base_gmv": 26858.09,
+          "curr_gmv": 26.02,
+          "delta": -26832.07
+        },
+        {
+          "country": "Australia",
+          "base_gmv": 25187.77,
+          "curr_gmv": 4964.38,
+          "delta": -20223.39
+        },
+        {
+          "country": "EIRE",
+          "base_gmv": 24863.61,
+          "curr_gmv": 42789.85,
+          "delta": 17926.24
+        }
+      ]
+    },
+    {
+      "base_month": "2011-07",
+      "curr_month": "2011-08",
+      "base_gmv": 719221.19,
+      "curr_gmv": 759138.38,
+      "delta": 39917.19,
+      "delta_pct": 5.55,
+      "method": "LMDI",
+      "contributions": {
+        "orders": -59443.89,
+        "items_per_order": 95365.01,
+        "unit_price": 3996.07
+      },
+      "primary_factor": "items_per_order",
+      "top_country_deltas": [
+        {
+          "country": "Netherlands",
+          "base_gmv": 26.02,
+          "curr_gmv": 40327.81,
+          "delta": 40301.79
+        },
+        {
+          "country": "EIRE",
+          "base_gmv": 42789.85,
+          "curr_gmv": 18353.75,
+          "delta": -24436.1
+        },
+        {
+          "country": "Australia",
+          "base_gmv": 4964.38,
+          "curr_gmv": 22489.2,
+          "delta": 17524.82
+        }
+      ]
+    },
+    {
+      "base_month": "2011-08",
+      "curr_month": "2011-09",
+      "base_gmv": 759138.38,
+      "curr_gmv": 1058590.17,
+      "delta": 299451.79,
+      "delta_pct": 39.45,
+      "method": "LMDI",
+      "contributions": {
+        "orders": 270097.22,
+        "items_per_order": 2431.3,
+        "unit_price": 26923.27
+      },
+      "primary_factor": "orders",
+      "top_country_deltas": [
+        {
+          "country": "United Kingdom",
+          "base_gmv": 608047.48,
+          "curr_gmv": 897076.47,
+          "delta": 289028.99
+        },
+        {
+          "country": "EIRE",
+          "base_gmv": 18353.75,
+          "curr_gmv": 43086.55,
+          "delta": 24732.8
+        },
+        {
+          "country": "Australia",
+          "base_gmv": 22489.2,
+          "curr_gmv": 5106.73,
+          "delta": -17382.47
+        }
+      ]
+    },
+    {
+      "base_month": "2011-09",
+      "curr_month": "2011-10",
+      "base_gmv": 1058590.17,
+      "curr_gmv": 1154979.3,
+      "delta": 96389.13,
+      "delta_pct": 9.11,
+      "method": "LMDI",
+      "contributions": {
+        "orders": 115935.39,
+        "items_per_order": -18471.57,
+        "unit_price": -1074.69
+      },
+      "primary_factor": "orders",
+      "top_country_deltas": [
+        {
+          "country": "United Kingdom",
+          "base_gmv": 897076.47,
+          "curr_gmv": 938975.01,
+          "delta": 41898.54
+        },
+        {
+          "country": "EIRE",
+          "base_gmv": 43086.55,
+          "curr_gmv": 24317.92,
+          "delta": -18768.63
+        },
+        {
+          "country": "Netherlands",
+          "base_gmv": 26937.26,
+          "curr_gmv": 40708.65,
+          "delta": 13771.39
+        }
+      ]
+    },
+    {
+      "base_month": "2011-10",
+      "curr_month": "2011-11",
+      "base_gmv": 1154979.3,
+      "curr_gmv": 1509496.33,
+      "delta": 354517.03,
+      "delta_pct": 30.69,
+      "method": "LMDI",
+      "contributions": {
+        "orders": 404633.74,
+        "items_per_order": -151851.13,
+        "unit_price": 101734.42
+      },
+      "primary_factor": "orders",
+      "top_country_deltas": [
+        {
+          "country": "United Kingdom",
+          "base_gmv": 938975.01,
+          "curr_gmv": 1325346.21,
+          "delta": 386371.2
+        },
+        {
+          "country": "Netherlands",
+          "base_gmv": 40708.65,
+          "curr_gmv": 25874.01,
+          "delta": -14834.64
+        },
+        {
+          "country": "Australia",
+          "base_gmv": 17150.53,
+          "curr_gmv": 7242.72,
+          "delta": -9907.81
+        }
+      ]
+    }
+  ],
+  "top_countries_completed": [
+    {
+      "country": "United Kingdom",
+      "gmv": 8432599.99,
+      "share_pct": 84.09,
+      "cum_pct": 84.09
+    },
+    {
+      "country": "EIRE",
+      "gmv": 276113.07,
+      "share_pct": 2.75,
+      "cum_pct": 86.84
+    },
+    {
+      "country": "Netherlands",
+      "gmv": 273718.32,
+      "share_pct": 2.73,
+      "cum_pct": 89.57
+    },
+    {
+      "country": "Germany",
+      "gmv": 220882.97,
+      "share_pct": 2.2,
+      "cum_pct": 91.78
+    },
+    {
+      "country": "France",
+      "gmv": 202438.19,
+      "share_pct": 2.02,
+      "cum_pct": 93.8
+    },
+    {
+      "country": "Australia",
+      "gmv": 138521.31,
+      "share_pct": 1.38,
+      "cum_pct": 95.18
+    },
+    {
+      "country": "Spain",
+      "gmv": 61260.9,
+      "share_pct": 0.61,
+      "cum_pct": 95.79
+    },
+    {
+      "country": "Switzerland",
+      "gmv": 57089.9,
+      "share_pct": 0.57,
+      "cum_pct": 96.36
+    },
+    {
+      "country": "Belgium",
+      "gmv": 39778.61,
+      "share_pct": 0.4,
+      "cum_pct": 96.75
+    },
+    {
+      "country": "Sweden",
+      "gmv": 38140.33,
+      "share_pct": 0.38,
+      "cum_pct": 97.13
+    }
+  ],
+  "pareto_a_tier_countries": [
+    "United Kingdom"
+  ],
+  "top_products_completed": [
+    {
+      "stock_code": "DOT",
+      "product_name": "DOTCOM POSTAGE",
+      "gmv": 186376.08
+    },
+    {
+      "stock_code": "22423",
+      "product_name": "REGENCY CAKESTAND 3 TIER",
+      "gmv": 168477.87
+    },
+    {
+      "stock_code": "85123A",
+      "product_name": "WHITE HANGING HEART T-LIGHT HOLDER",
+      "gmv": 102292.39
+    },
+    {
+      "stock_code": "47566",
+      "product_name": "PARTY BUNTING",
+      "gmv": 98585.85
+    },
+    {
+      "stock_code": "85099B",
+      "product_name": "JUMBO BAG RED RETROSPOT",
+      "gmv": 92113.15
+    },
+    {
+      "stock_code": "23166",
+      "product_name": "MEDIUM CERAMIC TOP STORAGE JAR",
+      "gmv": 81448.21
+    },
+    {
+      "stock_code": "M",
+      "product_name": "Manual",
+      "gmv": 77672.17
+    },
+    {
+      "stock_code": "POST",
+      "product_name": "POSTAGE",
+      "gmv": 75336.59
+    },
+    {
+      "stock_code": "22086",
+      "product_name": "PAPER CHAIN KIT 50'S CHRISTMAS",
+      "gmv": 58081.58
+    },
+    {
+      "stock_code": "23084",
+      "product_name": "RABBIT NIGHT LIGHT",
+      "gmv": 57321.97
+    }
+  ]
+}

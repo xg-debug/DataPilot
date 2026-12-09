@@ -13,8 +13,14 @@ from sqlglot import exp
 from app.core.errors import AppError, ErrorCode
 from app.modules.datasets.models import Dataset, DatasetField, DatasetTable
 from app.modules.datasets.service import get_owned_dataset, parse_uuid
+from app.modules.query.attribution.formula import (
+    draft_metric_formula_heuristic,
+    extract_decomposition_field_ids,
+    validate_metric_decomposition,
+)
 from app.modules.semantics.models import (
     MetricDefinition,
+    SemanticRule,
     SemanticTerm,
     SqlExample,
     TableRelation,
@@ -22,12 +28,17 @@ from app.modules.semantics.models import (
 from app.modules.semantics.schemas import (
     FieldBatchConfirmRequest,
     FieldUpdateRequest,
+    MetricFormulaDraftRequest,
     MetricPatchRequest,
     MetricUpsertRequest,
     RelationPatchRequest,
     RelationUpsertRequest,
+    RulePatchRequest,
+    RuleUpsertRequest,
+    SqlExampleConfirmRequest,
     SqlExamplePatchRequest,
     SqlExampleUpsertRequest,
+    StageSqlFromTurnRequest,
     TermPatchRequest,
     TermUpsertRequest,
 )
@@ -173,6 +184,9 @@ def _serialize_metric(m: MetricDefinition) -> Dict[str, Any]:
         "aggregation": m.aggregation,
         "field_id": str(m.field_id) if m.field_id else None,
         "filters": m.filters,
+        "formula_type": getattr(m, "formula_type", "SIMPLE"),
+        "decomposition": getattr(m, "decomposition_json", None),
+        "attribution_dimensions": list(getattr(m, "attribution_dimensions_json", None) or []),
         "default_time_field_id": str(m.default_time_field_id) if m.default_time_field_id else None,
         "status": m.status,
         "affected_reason": m.affected_reason,
@@ -209,6 +223,8 @@ def _serialize_sql_example(e: SqlExample) -> Dict[str, Any]:
         "dialect": e.dialect,
         "business_note": e.business_note,
         "dependency_field_ids": e.dependency_field_ids,
+        "source": getattr(e, "source", "MANUAL"),
+        "source_turn_id": str(e.source_turn_id) if getattr(e, "source_turn_id", None) else None,
         "human_confirmed": e.human_confirmed,
         "confirmed_at": e.confirmed_at.isoformat() if e.confirmed_at else None,
         "status": e.status,
@@ -217,6 +233,22 @@ def _serialize_sql_example(e: SqlExample) -> Dict[str, Any]:
         "semantic_revision": e.semantic_revision,
         "created_at": e.created_at.isoformat(),
         "updated_at": e.updated_at.isoformat(),
+    }
+
+
+def _serialize_rule(r: SemanticRule) -> Dict[str, Any]:
+    return {
+        "id": str(r.id),
+        "dataset_id": str(r.dataset_id),
+        "table_id": str(r.table_id),
+        "name": r.name,
+        "description": r.description,
+        "filter_spec": r.filter_spec_json,
+        "status": r.status,
+        "affected_reason": r.affected_reason,
+        "revision": r.revision,
+        "created_at": r.created_at.isoformat(),
+        "updated_at": r.updated_at.isoformat(),
     }
 
 
@@ -242,6 +274,7 @@ def get_semantics_overview(db: Session, owner_id: uuid.UUID, dataset_id: str) ->
     ).all()
     relations = db.scalars(select(TableRelation).where(TableRelation.dataset_id == dataset.id)).all()
     examples = db.scalars(select(SqlExample).where(SqlExample.dataset_id == dataset.id)).all()
+    rules = db.scalars(select(SemanticRule).where(SemanticRule.dataset_id == dataset.id)).all()
 
     return {
         "dataset_id": str(dataset.id),
@@ -258,6 +291,12 @@ def get_semantics_overview(db: Session, owner_id: uuid.UUID, dataset_id: str) ->
             "active": sum(1 for t in terms if t.status == "ACTIVE"),
             "draft": sum(1 for t in terms if t.status == "DRAFT"),
             "needs_revalidation": sum(1 for t in terms if t.status == "NEEDS_REVALIDATION"),
+        },
+        "rules": {
+            "total": len(rules),
+            "active": sum(1 for r in rules if r.status == "ACTIVE"),
+            "draft": sum(1 for r in rules if r.status == "DRAFT"),
+            "needs_revalidation": sum(1 for r in rules if r.status == "NEEDS_REVALIDATION"),
         },
         "fields": {
             "total": len(fields),
@@ -278,6 +317,11 @@ def get_semantics_overview(db: Session, owner_id: uuid.UUID, dataset_id: str) ->
                 1 for e in examples if e.status == "ACTIVE" and e.human_confirmed
             ),
             "unconfirmed": sum(1 for e in examples if not e.human_confirmed),
+            "staging": sum(
+                1
+                for e in examples
+                if getattr(e, "source", "MANUAL") == "STAGING_FROM_TURN" and e.status == "DRAFT"
+            ),
         },
     }
 
@@ -313,13 +357,35 @@ def update_field(
                     for flt in (metric.filters or [])
                     if isinstance(flt, dict)
                 }
+                decomp_fids = extract_decomposition_field_ids(
+                    getattr(metric, "decomposition_json", None),
+                    getattr(metric, "attribution_dimensions_json", None),
+                )
                 if (
                     metric.field_id == fld.id
                     or metric.default_time_field_id == fld.id
                     or str(fld.id) in filter_fids
+                    or str(fld.id) in decomp_fids
                 ):
                     metric.status = "NEEDS_REVALIDATION"
                     metric.affected_reason = f"依赖字段 {fld.physical_name} 已被设为禁止问数"
+
+            # Mark dependent active table rules as needs_revalidation when field becomes forbidden (AC-62)
+            rules = db.scalars(
+                select(SemanticRule).where(
+                    SemanticRule.dataset_id == dataset.id,
+                    SemanticRule.status == "ACTIVE",
+                )
+            ).all()
+            for rule in rules:
+                rule_fids = {
+                    str(flt.get("field_id"))
+                    for flt in (rule.filter_spec_json or [])
+                    if isinstance(flt, dict)
+                }
+                if str(fld.id) in rule_fids:
+                    rule.status = "NEEDS_REVALIDATION"
+                    rule.affected_reason = f"依赖字段 {fld.physical_name} 已被设为禁止问数"
     if payload.status is not None:
         fld.status = payload.status.value
 
@@ -513,6 +579,21 @@ def create_metric(
         filters=filters_dicts,
         target_status=payload.status.value,
     )
+    table_fields = db.scalars(
+        select(DatasetField).where(
+            DatasetField.table_id == tbl_id,
+            DatasetField.is_active.is_(True),
+        )
+    ).all()
+    table_fields_by_id = {str(f.id): f for f in table_fields}
+    validated_decomp, validated_dims = validate_metric_decomposition(
+        formula_type=payload.formula_type.value,
+        metric_field_id=str(fld_id) if fld_id else None,
+        decomposition=payload.decomposition,
+        attribution_dimensions=payload.attribution_dimensions,
+        table_fields_by_id=table_fields_by_id,
+        target_status=payload.status.value,
+    )
     metric = MetricDefinition(
         id=uuid.uuid4(),
         dataset_id=dataset.id,
@@ -522,6 +603,9 @@ def create_metric(
         aggregation=payload.aggregation.value,
         field_id=fld_id,
         filters=filters_dicts,
+        formula_type=payload.formula_type.value,
+        decomposition_json=validated_decomp,
+        attribution_dimensions_json=validated_dims,
         default_time_field_id=time_id,
         status=payload.status.value,
         revision=dataset.semantic_revision,
@@ -571,6 +655,21 @@ def update_metric(
         else list(metric.filters or [])
     )
     next_status = payload.status.value if payload.status is not None else metric.status
+    next_formula_type = (
+        payload.formula_type.value
+        if payload.formula_type is not None
+        else getattr(metric, "formula_type", "SIMPLE")
+    )
+    next_decomp = (
+        payload.decomposition
+        if payload.decomposition is not None
+        else getattr(metric, "decomposition_json", None)
+    )
+    next_dims = (
+        payload.attribution_dimensions
+        if payload.attribution_dimensions is not None
+        else list(getattr(metric, "attribution_dimensions_json", None) or [])
+    )
 
     tbl_id, fld_id, time_id = _validate_metric_references(
         db,
@@ -579,6 +678,21 @@ def update_metric(
         field_id_str=next_field,
         time_field_id_str=next_time,
         filters=next_filters,
+        target_status=next_status,
+    )
+    table_fields = db.scalars(
+        select(DatasetField).where(
+            DatasetField.table_id == tbl_id,
+            DatasetField.is_active.is_(True),
+        )
+    ).all()
+    table_fields_by_id = {str(f.id): f for f in table_fields}
+    validated_decomp, validated_dims = validate_metric_decomposition(
+        formula_type=next_formula_type,
+        metric_field_id=str(fld_id) if fld_id else None,
+        decomposition=next_decomp,
+        attribution_dimensions=next_dims,
+        table_fields_by_id=table_fields_by_id,
         target_status=next_status,
     )
 
@@ -592,6 +706,9 @@ def update_metric(
     metric.field_id = fld_id
     metric.default_time_field_id = time_id
     metric.filters = next_filters
+    metric.formula_type = next_formula_type
+    metric.decomposition_json = validated_decomp
+    metric.attribution_dimensions_json = validated_dims
     metric.status = next_status
     if next_status == "ACTIVE":
         metric.affected_reason = None
@@ -600,6 +717,27 @@ def update_metric(
     db.commit()
     db.refresh(metric)
     return _serialize_metric(metric)
+
+
+def draft_metric_formula(
+    db: Session, owner_id: uuid.UUID, dataset_id: str, payload: MetricFormulaDraftRequest
+) -> Dict[str, Any]:
+    """Generate a DRAFT declarative metric decomposition & orthogonal dimensions for review (AC-64)."""
+    dataset = get_owned_dataset(db, owner_id, dataset_id)
+    tbl = _get_dataset_table(db, dataset.id, payload.table_id)
+    fields = db.scalars(
+        select(DatasetField).where(
+            DatasetField.table_id == tbl.id,
+            DatasetField.is_active.is_(True),
+        )
+    ).all()
+    serialized = [_serialize_field(f) for f in fields]
+    return draft_metric_formula_heuristic(
+        table_id=str(tbl.id),
+        table_fields=serialized,
+        metric_name=payload.metric_name.strip(),
+        total_field_id=payload.total_field_id,
+    )
 
 
 def delete_metric(db: Session, owner_id: uuid.UUID, dataset_id: str, metric_id: str) -> Dict[str, Any]:
@@ -859,8 +997,271 @@ def delete_sql_example(
     return {"deleted": True, "example_id": example_id}
 
 
+def _sync_embeddings_safe(db: Session, *, owner_id: uuid.UUID, dataset_id: uuid.UUID) -> Dict[str, Any]:
+    from app.modules.query.retrieval.hybrid_search import sync_dataset_embeddings
+
+    summary = sync_dataset_embeddings(db, owner_id=owner_id, dataset_id=dataset_id)
+    db.commit()
+    return summary
+
+
+def stage_sql_example_from_turn(
+    db: Session,
+    owner_id: uuid.UUID,
+    dataset_id: str,
+    payload: StageSqlFromTurnRequest,
+) -> Dict[str, Any]:
+    """Send a succeeded turn's SQL to DRAFT Staging queue without auto-activating (D-15 / AC-63)."""
+    from app.modules.query.models import QueryAttempt, QueryExecution, QueryTurn
+
+    dataset = get_owned_dataset(db, owner_id, dataset_id)
+    tid = parse_uuid(payload.turn_id, ErrorCode.NOT_FOUND, "查询轮次不存在。")
+    turn = db.scalar(
+        select(QueryTurn).where(
+            QueryTurn.id == tid,
+            QueryTurn.owner_id == owner_id,
+            QueryTurn.dataset_id == dataset.id,
+        )
+    )
+    if turn is None:
+        raise AppError(
+            code=ErrorCode.NOT_FOUND,
+            message="查询轮次不存在。",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+    exec_row = db.scalar(
+        select(QueryExecution)
+        .join(QueryAttempt, QueryExecution.attempt_id == QueryAttempt.id)
+        .where(
+            QueryAttempt.turn_id == turn.id,
+            QueryExecution.status == "SUCCEEDED",
+        )
+        .order_by(QueryExecution.created_at.desc())
+    )
+    if exec_row is None or not exec_row.sql_redacted.strip():
+        raise AppError(
+            code=ErrorCode.VALIDATION_ERROR,
+            message="仅成功执行并生成有效 SQL 的轮次可进入待审核示例队列。",
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+
+    dialect = "mysql" if dataset.source_type == "MYSQL" else "postgresql"
+    _validate_readonly_example_sql(exec_row.sql_redacted, dialect)
+
+    example = SqlExample(
+        id=uuid.uuid4(),
+        dataset_id=dataset.id,
+        question=turn.question.strip(),
+        sql_text=exec_row.sql_redacted.strip(),
+        dialect=dialect,
+        business_note=payload.business_note.strip(),
+        dependency_field_ids=[],
+        source="STAGING_FROM_TURN",
+        source_turn_id=turn.id,
+        human_confirmed=False,
+        confirmed_at=None,
+        status="DRAFT",
+        schema_revision=dataset.schema_revision,
+        semantic_revision=dataset.semantic_revision,
+    )
+    db.add(example)
+    db.commit()
+    db.refresh(example)
+    return _serialize_sql_example(example)
+
+
+def confirm_sql_example(
+    db: Session,
+    owner_id: uuid.UUID,
+    dataset_id: str,
+    example_id: str,
+    payload: Optional[SqlExampleConfirmRequest] = None,
+) -> Dict[str, Any]:
+    """Explicitly confirm and activate a DRAFT/Staging SQL example and refresh embeddings (AC-63)."""
+    dataset = get_owned_dataset(db, owner_id, dataset_id)
+    eid = parse_uuid(example_id, ErrorCode.NOT_FOUND, "SQL 示例不存在。")
+    ex = db.scalar(
+        select(SqlExample).where(SqlExample.id == eid, SqlExample.dataset_id == dataset.id)
+    )
+    if ex is None:
+        raise AppError(
+            code=ErrorCode.NOT_FOUND,
+            message="SQL 示例不存在。",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    _validate_readonly_example_sql(ex.sql_text, ex.dialect)
+    for fid in ex.dependency_field_ids or []:
+        fld = _get_dataset_field(db, dataset.id, str(fid))
+        if not fld.is_query_allowed:
+            raise AppError(
+                code=ErrorCode.FORBIDDEN,
+                message=f"示例依赖禁止问数字段「{fld.physical_name}」，无法启用。",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+
+    if payload is not None:
+        if payload.question is not None:
+            ex.question = payload.question.strip()
+        if payload.business_note is not None:
+            ex.business_note = payload.business_note.strip()
+
+    ex.human_confirmed = True
+    ex.confirmed_at = datetime.now(timezone.utc)
+    ex.status = "ACTIVE"
+    ex.affected_reason = None
+    ex.semantic_revision = dataset.semantic_revision
+    _bump_semantic_revision(dataset)
+    db.commit()
+    db.refresh(ex)
+    _sync_embeddings_safe(db, owner_id=owner_id, dataset_id=dataset.id)
+    return _serialize_sql_example(ex)
+
+
+def _validate_rule_filters(
+    db: Session,
+    *,
+    dataset_id: uuid.UUID,
+    table_id_str: str,
+    filter_spec: List[Dict[str, Any]],
+    target_status: str,
+) -> uuid.UUID:
+    tbl = _get_dataset_table(db, dataset_id, table_id_str)
+    if not filter_spec:
+        raise AppError(
+            code=ErrorCode.VALIDATION_ERROR,
+            message="表级口径规则至少需要一条结构化过滤条件。",
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+    for flt in filter_spec:
+        fld = _get_dataset_field(db, dataset_id, str(flt["field_id"]), expected_table_id=tbl.id)
+        if target_status == "ACTIVE" and not fld.is_query_allowed:
+            raise AppError(
+                code=ErrorCode.FORBIDDEN,
+                message=f"规则引用了禁止问数字段「{fld.physical_name}」，无法启用（AC-62）。",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+    return tbl.id
+
+
+def list_rules(db: Session, owner_id: uuid.UUID, dataset_id: str) -> List[Dict[str, Any]]:
+    dataset = get_owned_dataset(db, owner_id, dataset_id)
+    rows = db.scalars(
+        select(SemanticRule)
+        .where(SemanticRule.dataset_id == dataset.id)
+        .order_by(SemanticRule.created_at)
+    ).all()
+    return [_serialize_rule(r) for r in rows]
+
+
+def create_rule(
+    db: Session, owner_id: uuid.UUID, dataset_id: str, payload: RuleUpsertRequest
+) -> Dict[str, Any]:
+    dataset = get_owned_dataset(db, owner_id, dataset_id)
+    filters_dicts = [f.model_dump() for f in payload.filter_spec]
+    tbl_id = _validate_rule_filters(
+        db,
+        dataset_id=dataset.id,
+        table_id_str=payload.table_id,
+        filter_spec=filters_dicts,
+        target_status=payload.status.value,
+    )
+    rule = SemanticRule(
+        id=uuid.uuid4(),
+        dataset_id=dataset.id,
+        table_id=tbl_id,
+        name=payload.name.strip(),
+        description=payload.description.strip(),
+        filter_spec_json=filters_dicts,
+        status=payload.status.value,
+        revision=dataset.semantic_revision,
+    )
+    db.add(rule)
+    _bump_semantic_revision(dataset)
+    db.commit()
+    db.refresh(rule)
+    if rule.status == "ACTIVE":
+        _sync_embeddings_safe(db, owner_id=owner_id, dataset_id=dataset.id)
+    return _serialize_rule(rule)
+
+
+def update_rule(
+    db: Session,
+    owner_id: uuid.UUID,
+    dataset_id: str,
+    rule_id: str,
+    payload: RulePatchRequest,
+) -> Dict[str, Any]:
+    dataset = get_owned_dataset(db, owner_id, dataset_id)
+    rid = parse_uuid(rule_id, ErrorCode.NOT_FOUND, "表级口径规则不存在。")
+    rule = db.scalar(
+        select(SemanticRule).where(SemanticRule.id == rid, SemanticRule.dataset_id == dataset.id)
+    )
+    if rule is None:
+        raise AppError(
+            code=ErrorCode.NOT_FOUND,
+            message="表级口径规则不存在。",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    next_filters = (
+        [f.model_dump() for f in payload.filter_spec]
+        if payload.filter_spec is not None
+        else list(rule.filter_spec_json or [])
+    )
+    next_status = payload.status.value if payload.status is not None else rule.status
+    _validate_rule_filters(
+        db,
+        dataset_id=dataset.id,
+        table_id_str=str(rule.table_id),
+        filter_spec=next_filters,
+        target_status=next_status,
+    )
+
+    if payload.name is not None:
+        rule.name = payload.name.strip()
+    if payload.description is not None:
+        rule.description = payload.description.strip()
+    rule.filter_spec_json = next_filters
+    rule.status = next_status
+    if next_status == "ACTIVE":
+        rule.affected_reason = None
+    rule.revision = dataset.semantic_revision
+    _bump_semantic_revision(dataset)
+    db.commit()
+    db.refresh(rule)
+    _sync_embeddings_safe(db, owner_id=owner_id, dataset_id=dataset.id)
+    return _serialize_rule(rule)
+
+
+def delete_rule(db: Session, owner_id: uuid.UUID, dataset_id: str, rule_id: str) -> Dict[str, Any]:
+    dataset = get_owned_dataset(db, owner_id, dataset_id)
+    rid = parse_uuid(rule_id, ErrorCode.NOT_FOUND, "表级口径规则不存在。")
+    rule = db.scalar(
+        select(SemanticRule).where(SemanticRule.id == rid, SemanticRule.dataset_id == dataset.id)
+    )
+    if rule is None:
+        raise AppError(
+            code=ErrorCode.NOT_FOUND,
+            message="表级口径规则不存在。",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+    db.delete(rule)
+    _bump_semantic_revision(dataset)
+    db.commit()
+    _sync_embeddings_safe(db, owner_id=owner_id, dataset_id=dataset.id)
+    return {"deleted": True, "rule_id": rule_id}
+
+
+def sync_embeddings_for_dataset(
+    db: Session, owner_id: uuid.UUID, dataset_id: str
+) -> Dict[str, Any]:
+    dataset = get_owned_dataset(db, owner_id, dataset_id)
+    return _sync_embeddings_safe(db, owner_id=owner_id, dataset_id=dataset.id)
+
+
 def get_trusted_semantic_context(db: Session, dataset_id: uuid.UUID) -> Dict[str, Any]:
-    """Return ONLY active, authorized, human-approved semantic assets for query planning (AC-13/15/16/36/55)."""
+    """Return ONLY active, authorized, human-approved semantic assets for query planning (AC-13/15/16/36/55/62)."""
     tables = db.scalars(
         select(DatasetTable).where(
             DatasetTable.dataset_id == dataset_id,
@@ -889,6 +1290,12 @@ def get_trusted_semantic_context(db: Session, dataset_id: uuid.UUID) -> Dict[str
             MetricDefinition.status == "ACTIVE",
         )
     ).all()
+    rules = db.scalars(
+        select(SemanticRule).where(
+            SemanticRule.dataset_id == dataset_id,
+            SemanticRule.status == "ACTIVE",
+        )
+    ).all()
     relations = db.scalars(
         select(TableRelation).where(
             TableRelation.dataset_id == dataset_id,
@@ -908,6 +1315,7 @@ def get_trusted_semantic_context(db: Session, dataset_id: uuid.UUID) -> Dict[str
         "fields": [_serialize_field(f) for f in allowed_fields],
         "terms": [_serialize_term(t) for t in terms],
         "metrics": [_serialize_metric(m) for m in metrics],
+        "rules": [_serialize_rule(r) for r in rules],
         "relations": [_serialize_relation(r) for r in relations],
         "sql_examples": [_serialize_sql_example(e) for e in examples],
     }

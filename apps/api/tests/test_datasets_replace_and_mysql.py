@@ -484,3 +484,88 @@ def test_mysql_schema_refresh_selectively_invalidates_changed_columns(
     assert ref.json()["schema_diff"]["invalidated_metrics"] == ["旧手续费"]
     metrics_map = {m["name"]: m["status"] for m in client.get(f"/api/v1/datasets/{ds_id}/metrics", headers=headers).json()["items"]}
     assert metrics_map == {"GMV总和": "ACTIVE", "旧手续费": "NEEDS_REVALIDATION"}
+
+
+def test_list_datasource_tables_returns_columns_and_enforces_owner_isolation(
+    client: TestClient,
+    mail_sender: InMemoryMailSender,
+    mysql_inspector: InMemoryMySQLInspector,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(get_settings(), "mysql_allow_private_networks", False)
+    owner_token = _register_activate_and_login(client, mail_sender, "ds-tables-owner@example.com")
+    other_token = _register_activate_and_login(client, mail_sender, "ds-tables-other@example.com")
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    other_headers = {"Authorization": f"Bearer {other_token}"}
+
+    mysql_inspector.register_database(
+        "sales_dw",
+        [
+            IntrospectedTable(
+                schema_name="sales_dw",
+                physical_name="fact_orders",
+                object_type="TABLE",
+                row_estimate=12800,
+                comment="订单事实表",
+                columns=[
+                    IntrospectedColumn("order_id", "BIGINT", False, comment="订单ID", is_primary_key=True),
+                    IntrospectedColumn("pay_amount", "DECIMAL(12,2)", False, comment="实付金额"),
+                ],
+            ),
+            IntrospectedTable(
+                schema_name="sales_dw",
+                physical_name="v_daily_gmv",
+                object_type="VIEW",
+                row_estimate=365,
+                comment="日汇总视图",
+                columns=[
+                    IntrospectedColumn("dt", "DATE", False, comment="日期"),
+                    IntrospectedColumn("gmv", "DECIMAL(14,2)", True, comment="日GMV"),
+                ],
+            ),
+        ],
+    )
+
+    conn = client.post(
+        "/api/v1/datasources",
+        headers=owner_headers,
+        json={
+            "name": "销售数仓只读库",
+            "host": "93.184.216.36",
+            "port": 3306,
+            "database": "sales_dw",
+            "username": "bi_ro",
+            "password": "StrongReadOnlyPass123",
+        },
+    )
+    assert conn.status_code == 201, conn.text
+    conn_id = conn.json()["id"]
+
+    tables_resp = client.get(f"/api/v1/datasources/{conn_id}/tables", headers=owner_headers)
+    assert tables_resp.status_code == 200, tables_resp.text
+    body = tables_resp.json()
+    assert body["datasource_id"] == conn_id
+    assert body["database"] == "sales_dw"
+    assert [item["name"] for item in body["items"]] == ["fact_orders", "v_daily_gmv"]
+    assert body["items"][0]["comment"] == "订单事实表"
+    assert body["items"][0]["row_estimate"] == 12800
+    assert body["items"][0]["columns"] == [
+        {
+            "name": "order_id",
+            "data_type": "BIGINT",
+            "nullable": False,
+            "comment": "订单ID",
+            "is_primary_key": True,
+        },
+        {
+            "name": "pay_amount",
+            "data_type": "DECIMAL(12,2)",
+            "nullable": False,
+            "comment": "实付金额",
+            "is_primary_key": False,
+        },
+    ]
+
+    # Cross-owner access must return 404 without existence leakage
+    cross_resp = client.get(f"/api/v1/datasources/{conn_id}/tables", headers=other_headers)
+    assert cross_resp.status_code == 404

@@ -1,8 +1,8 @@
-# DataPilot · 通用 AI 智能数据分析工作台
+# DataPilot · 企业级 Multi-Agent 智能数据分析与归因平台
 
 <p>
-  <strong>面向业务人员与数据分析师的通用 AI 智能数据分析工作台（V1.0）</strong><br/>
-  组织完整数据分析闭环：<code>数据接入 → 语义确认 → 自然语言提问 → 查询生成与校验 → 结果理解 → 分析复用 → 反馈迭代</code>
+  <strong>面向业务人员与数据分析师的企业级 AI 智能问数与根因诊断工作台（V1.5）</strong><br/>
+  组织完整数据分析闭环：<code>多源数据接入 → 语义治理与规则门控 → 多智能体问数与追问 → 归因诊断与统计沙箱 → 分析资产与评测迭代</code>
 </p>
 
 <p>
@@ -18,14 +18,13 @@
 
 ## 核心能力与工程特性
 
-- **账号安全与权限隔离（FR-01 / D-11 / P-01）**：邮箱注册待激活（`PENDING_EMAIL → ACTIVE`）、一次性邮箱验证与密码重置令牌（重置自动撤销全部 Refresh 会话）、Argon2id 口令散列、JWT Access Token + HttpOnly Refresh Cookie 轮换与复用检测、Redis/内存限流、全业务路由严格 `owner_id` 隔离。
-- **多源接入与严格解析（FR-02 / P-02 / P-10）**：
-  - **Excel（`.xlsx`）与 CSV（`UTF-8` / `UTF-8-BOM` / `GB18030`）**：拒绝旧式 `.xls` 与隐式乱码替换；隐藏 Sheet 默认不勾选；重复列名与非空类型转换错误精确定位到 Sheet、行号与原值并阻断提交，仅完全空白行跳过并精确计数；内置文件大小、Sheet 数、单表/总行数及耗时可配置配额（不静默截断）。
-  - **Excel Copy-on-Write 原子替换与版本租约（D-02 / P-08）**：新版本在 `imported` Schema 下独立物化并全量校验通过后原子切换指针，失败保留旧版；在飞查询持有 `dataset_version_ref` 租约直到结束才安全回收旧物理表；Schema 变更仅令受影响语义资产标记 `NEEDS_REVALIDATION`（D-07）。
-  - **MySQL 只读连接复用与 SSRF 防护（P-09）**：端口白名单、云元数据/内网/回环地址 SSRF 拦截、Fernet 密文凭证存储、多数据集复用同一连接且严格限定已勾选授权表；删除数据集不级联删除连接，连接仍有引用时返回 `409 DATASOURCE_IN_USE`。
-- **渐进式语义治理与人工门控（FR-03 / P-06）**：字段问数权限（`is_query_allowed`）与 PII 敏感提示、低风险字段批量确认、术语/指标/表关联/SQL 示例 CRUD；SQL 示例经 `sqlglot` AST 只读校验并强制 `human_confirmed=True` 人工确认门控后才进入可信上下文。
-- **私有对象存储与异步任务恢复（D-05 / D-12）**：MinIO 私有 Bucket + 服务端鉴权签名下载（跨用户拒绝 `403`）；Celery + Redis Broker + Redis Streams 增量进度推送 + PostgreSQL 权威任务状态持久化 + `GET /api/v1/tasks/{id}/events` SSE 断点续传与断线冷恢复。
-- **安全基线与 CI（P1-08）**：日志自动脱敏（Bearer/JWT、Cookie、数据库口令、`sk-` 密钥）、安全响应头、`validate_runtime_security` 生产环境强校验、无普通用户 SQL 执行入口红线（P-04），配套 GitHub Actions CI。
+- **Multi-Agent 编排与 S0–S3 分级查询路由**：构建 `IntentAgent → Supervisor → QueryAgent / AnalysisAgent` 多智能体协同链路；基于 Join 深度、窗口函数、CTE/子查询及多阶段 DAG 复杂度特征路由 **S0（确定性编译）~ S3（分治拆解）** 四级策略与快/慢模型分层调度；支持受控 Bounded ReAct 有限步修复与基于结构化 `PlanPatch` 的多轮追问增量改写。
+- **渐进式语义治理与 pgvector + RRF 混合检索**：基于 PostgreSQL `pgvector` 与中英文 N-gram 词法匹配执行 RRF 融合排序与 Schema Linking 表/字段剪枝；支持表级强制业务规则（`semantic_rule`）、字段问数权限与 PII 敏感拦截、术语/指标/表关系管理，以及“对话 SQL 推荐入 Staging → 人工审核启用并向量化”的闭环飞轮。
+- **LMDI / Shapley 波动归因引擎与 AST 安全计算沙箱**：支持声明式乘法/加法/比率指标拆解与恒等式校验，遇零/负值边界自动退化为 Shapley 精确连环替代，生成可溯源多层诊断树；高阶统计分析通过 Python `ast` 模块/内置函数白名单与无网超时沙箱执行，严防代码注入与大模型数值幻觉。
+- **多源接入与生产级安全基线**：
+  - **Excel / CSV 严格解析与异步 CoW 替换**：拒绝旧式 `.xls` 与隐式乱码替换，支持 `async_mode=true` 提交 Celery 后台导入/替换任务；Copy-on-Write 版本指针切换配合在飞查询租约，保证并发查询不中断。
+  - **MySQL 只读连接与 SSRF 防护**：支持三步向导式数据源接入与实时表/字段结构探测、Fernet 密文凭证存储、SSRF 内网/元数据拦截及引用删除保护。
+  - **全栈安全隔离**：Argon2id + 一次性邮箱验证/重置 + JWT/HttpOnly Refresh 轮换、全路由 `owner_id` 隔离、`sqlglot` AST 只读 SQL 门禁（无直连 SQL 执行入口）、MinIO 私有 Bucket 鉴权下载与 7 节点 `QueryTrace` 全链路可观测。
 
 ---
 
@@ -33,24 +32,26 @@
 
 ```mermaid
 flowchart LR
-  Web["React 18 + AntD 5 + ECharts 5<br/>apps/web (:5173)"] -->|/api/v1 REST & SSE| API["FastAPI 模块化单体<br/>apps/api (:8000)"]
-  API -->|元数据 & imported 物理表| PG[("PostgreSQL 16<br/>pgvector (:5432)")]
+  Web["React 18 + AntD 5 + ECharts 5<br/>Dev :5173 / Prod Nginx :8080"] -->|/api/v1 REST & SSE| API["FastAPI 模块化单体<br/>apps/api (:8000)"]
+  API -->|Intent / Supervisor / S0-S3| Agents["Multi-Agent & Attribution<br/>LMDI/Shapley + AST Sandbox"]
+  API -->|元数据 & imported 物理表 & HNSW 向量| PG[("PostgreSQL 16<br/>pgvector (:5432)")]
   API -->|私有上传 & 导出对象| MinIO[("MinIO Private S3<br/>(:9000 / :9001)")]
-  API -->|任务入队 & 进度消费| Redis[("Redis 7<br/>Broker + Streams (:6379)")]
-  Redis --> Worker["Celery Worker<br/>datapilot.*"]
-  Worker -->|状态落库 & 物理表写入| PG
+  API -->|任务入队 & SSE Streams| Redis[("Redis 7<br/>Broker + Streams (:6379)")]
+  Redis --> Worker["Celery Worker<br/>异步导入/替换/导出"]
+  Worker -->|物化物理表 & 状态落库| PG
   Worker -->|对象读写| MinIO
   API -->|SMTP 激活/重置邮件| Mailpit["Mailpit (:1025 / :8025)"]
-  API -.->|只读受限 Schema/查询| MySQL[("用户自建 MySQL 只读库")]
+  API -.->|只读受限 Schema/查询| MySQL[("外部 MySQL 只读库")]
 ```
 
 | 层级 | 技术选型 | 说明 |
 |---|---|---|
-| 前端 SPA | React 18, TypeScript, Vite 6, Ant Design 5, React Router 6, TanStack Query, Zustand 5, ECharts 5 | 内存态 JWT + 单飞 401 无感刷新拦截器、类型化 API 客户端 |
-| 后端 API | FastAPI, Pydantic v2, SQLAlchemy 2, Alembic, SQLGlot, PyJWT, Argon2-CFFI, Cryptography | 模块化单体，统一错误信封与敏感日志脱敏 |
-| 异步与存储 | Celery 5, Redis 7 (Broker + Streams), MinIO (`pgsty/minio`), openpyxl, PyMySQL | 后台长任务权威落库 + 流式进度推送 + 私有对象存储 |
-| 数据库 | PostgreSQL 16 (`pgvector/pgvector:pg16`, psycopg3) | 平台元数据表、`imported` 版本化物理表、向量扩展 |
-| 质量与 CI | pytest, ruff, TypeScript `tsc`, GitHub Actions, `scripts/check_security_baseline.py` | SQLite 单测 + 真实 PostgreSQL 16 + MinIO 集成测试 |
+| 前端 SPA | React 18, TypeScript, Vite 6, Ant Design 5, React Router 6, TanStack Query, Zustand 5, ECharts 5 | 三步向导接入、极简对话工作区、7 节点 `QueryTrace` 抽屉、V1.5 语义治理与公式拆解 UI |
+| 后端 API | FastAPI, Pydantic v2, SQLAlchemy 2, Alembic (`0001`–`0006`), SQLGlot, PyJWT, Argon2-CFFI | 模块化单体、POST SSE 流式推送、同会话原子锁、敏感日志脱敏与统一错误信封 |
+| AI 与检索 | `IntentAgent` / `Supervisor` / `AnalysisAgent`, `pgvector` HNSW + N-gram RRF, LMDI/Shapley, AST Sandbox | 轻重模型分层调度、Schema 剪枝、受控 Bounded ReAct、多轮 `PlanPatch` |
+| 异步与存储 | Celery 5, Redis 7 (Broker + Streams), MinIO (`pgsty/minio`), openpyxl, PyMySQL | 大文件异步导入/CoW 替换、Redis Streams + DB 断点续传、私有签名下载 |
+| 数据库 | PostgreSQL 16 (`pgvector/pgvector:pg16`, psycopg3) | 业务元数据、`imported` 版本化物理表、`semantic_embedding` 向量表 |
+| 评测与交付 | `scripts/eval/` 6D Harness, `pytest`, `ruff`, `tsc`, GitHub Actions, Nginx + Prod Compose | 40 题真实数据集 6D 评测与消融对比、非 root 容器镜像与一键 E2E 冒烟脚本 |
 
 ---
 
@@ -58,77 +59,91 @@ flowchart LR
 
 | 阶段 | 范围 | 状态 | 核心交付与验收覆盖 |
 |---|---|---|---|
-| **Phase 1 · 平台基座** | `P1-01 ~ P1-08` | ✅ 已完成 | Monorepo、Docker Compose 全栈容器、Alembic `0001`、认证邮件激活/找回/JWT 轮换（AC-41~43）、React 登录与路由守卫、MinIO 私有下载鉴权（AC-40）、Celery/Redis Streams/SSE 恢复（AC-37）、安全基线与 CI |
-| **Phase 2 · 数据集与语义** | `P2-01 ~ P2-06` | ✅ 已完成 | Alembic `0002`、Excel/CSV 严格解析与配额（AC-06/07/44~46/58）、CoW 原子替换与版本租约（AC-08~10/56）、MySQL SSRF 防护与 P-09 引用保护（AC-03~05/57）、语义 CRUD/权限/门控（AC-11~13/15/16/36/55） |
-| **Phase 3 · 基础问数** | `P3-01 ~ P3-06` | ⏳ 下一阶段 | `QueryIntent` / `QueryPlan` 绑定、S0/S1 SQL 生成、SQLGlot AST Guard、FastAPI POST SSE 与同会话并发锁（AC-17~25/47~49） |
-| **Phase 4 · 多策略与多轮** | `P4-01 ~ P4-04` | 📋 规划中 | S2 Plan-First、S3 Divide-and-Conquer、Bounded ReAct 有限修复、多轮 `PlanPatch` |
-| **Phase 5 · 资产与反馈** | `P5-01 ~ P5-06` | 📋 规划中 | 我的分析、重跑与临时试算隔离、CSV/XLSX 溯源导出、三态反馈与数据集清理（AC-26~36/50~55） |
-| **Phase 6 · 发布前验证** | `P6-01 ~ P6-04` | 📋 规划中 | Golden Text-to-SQL 评测集、安全隔离回归、性能压测与生产部署验收 |
+| **Phase 1 · 平台基座** | `P1-01 ~ P1-08` | ✅ 已完成 | Monorepo、Docker Compose、Alembic `0001`、Argon2id 认证与 Refresh 轮换、MinIO 私有鉴权、Celery/Redis Streams/SSE 恢复、安全基线与 CI |
+| **Phase 2 · 数据集与语义** | `P2-01 ~ P2-06` | ✅ 已完成 | Alembic `0002`、Excel/CSV 严格解析、CoW 原子替换与租约回收、MySQL SSRF 防护与实时表/字段探测、三步向导接入与语义权限门控 |
+| **Phase 3–4 · 问数与多轮引擎** | `P3-01 ~ P4-04` | ✅ 已完成 | Alembic `0003`–`0004`、`QueryPlan` 绑定、S0–S3 策略路由、`sqlglot` AST 只读校验、Bounded ReAct 修复、多轮 `PlanPatch` 与 SSE 并发锁 |
+| **Phase 5 · 分析资产与反馈** | `P5-01 ~ P5-06` | ✅ 已完成 | Alembic `0005`、我的分析（同名隔离、正式重跑、临时试算）、CSV/XLSX 授权溯源导出、三态反馈闭环与资源清理 |
+| **Phase 7 · V1.5 智能体与归因** | `P7-01 ~ P7-07` | ✅ 已完成 | Alembic `0006`、Multi-Agent + `QueryTrace` 前端可视化、`pgvector` RRF 混合检索、表级规则与 SQL Staging 审核 UI、LMDI/Shapley 归因树、AST 沙箱、Celery 异步文件导入/替换 |
+| **Phase 6 · 评测与生产交付** | `P6-01 ~ P6-04` | ✅ 已完成（持续扩展在线 LLM 实测） | 40 题真实 UCI 数据集 6D 评测与 4 组消融实验、非 root API/Nginx 生产镜像、`docker-compose.prod.yml` 与全链路 E2E 冒烟脚本 |
 
 ---
 
-## 快速开始（Docker Compose 一键启动）
+## V1.5 40 题 6D 评测与消融实验结果（离线确定性基线）
 
-### 1. 环境准备
+基于真实 **UCI Machine Learning Repository — Online Retail（516,384 条真实交易明细聚合，40 道评测用例）** 在**离线确定性基线模式**（`Fast/Strong Tokens: 0/0`，未调用外部大模型计费 API）下的 4 组消融对照实测结果如下（评测脚本与复现说明见 [scripts/eval/README.md](scripts/eval/README.md)）：
 
-- Docker Desktop / Docker Engine（带 `docker compose`）
-- 可选本地调试工具：Python `>=3.12`、Node.js `>=22`、`pnpm`
+| 实验组 | 6D 综合均分 | 用例通过率 | D1 因子精度 | D2 诊断树 | D3 工具轨迹 | D5 SQL 校验 | D6 数值忠实度 | P50 延迟 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Baseline（纯底层表结构） | 62.02 | 37.5% | 0.0 | 0.0 | 81.5 | 34.0 | 89.3 | 7 ms |
+| + 语义指标与表级规则库 | 73.22 | 65.0% | 0.0 | 0.0 | 82.0 | 65.0 | 89.3 | 7 ms |
+| + 混合检索（Schema 剪枝） | 73.22 | 65.0% | 0.0 | 0.0 | 82.0 | 65.0 | 89.3 | 27 ms |
+| 完整 V1.5（+ 归因引擎 + 统计沙箱） | **91.09** | **92.5%** | **98.1** | **100.0** | **88.1** | **92.5** | **97.3** | 27 ms |
+
+> 注：如需在接入真实大模型（如阿里云百炼 / OpenAI 兼容网关）后运行完整在线评测与 LLM-as-Judge，请配置 `.env` 后执行 `scripts/eval/README.md` 中的在线命令：
+> ```bash
+> apps/api/.venv/bin/python scripts/eval/run_eval.py \
+>   --base-url http://127.0.0.1:8000 \
+>   --token "<YOUR_JWT>" \
+>   --dataset-id "<YOUR_DATASET_ID>" \
+>   --suite scripts/eval/golden_uci_online_retail.json
+> ```
+
+---
+
+## 快速开始
+
+### 1. 本地开发环境（Docker Compose）
 
 ```bash
 cp .env.example .env
 docker compose up -d --build
 ```
 
-> **提示**：请按需修改 `.env` 中的密钥与模型配置，切勿将 `.env` 提交至版本库。
-
-### 2. 服务端口与访问地址
-
 | 服务 | 容器名 | 端口 / 地址 | 用途 |
 |---|---|---|---|
-| Web 前端 | `datapilot-web` | `http://localhost:5173` | React SPA（内置 `/api` 反向代理至 API） |
+| Web 前端 | `datapilot-web` | `http://localhost:5173` | React SPA（内置 `/api` 代理至 API） |
 | FastAPI 后端 | `datapilot-api` | `http://localhost:8000` / `/docs` | REST & SSE 接口、健康检查 `/healthz` |
+| Celery Worker | `datapilot-worker` | — | 后台异步大文件导入/替换/导出任务 |
 | Mailpit 邮件沙箱 | `datapilot-mailpit` | `http://localhost:8025`（SMTP `1025`） | 本地开发查看激活邮件与重置密码邮件 |
 | MinIO 控制台 | `datapilot-minio` | `http://localhost:9001`（S3 API `9000`） | 私有对象存储管理（默认 Bucket `datapilot-private`） |
-| PostgreSQL 16 | `datapilot-postgres` | `localhost:5432` | 主业务库与 `imported` 物理表 Schema |
+| PostgreSQL 16 | `datapilot-postgres` | `localhost:5432` | 主业务库、`imported` 物理表、`pgvector` |
 | Redis 7 | `datapilot-redis` | `localhost:6379` | Celery Broker、Streams 事件与限流 |
+
+### 2. 生产部署栈（非 root API + Nginx 静态托管）
+
+```bash
+# 确保 .env 已设置 APP_ENV=production 及强随机密钥与数据库密码
+docker compose -f docker-compose.prod.yml up -d --build
+```
+
+生产栈由 `apps/web/Dockerfile` 多阶段构建并托管于 `nginxinc/nginx-unprivileged`（默认映射宿主 `WEB_PORT=80` 至容器 `8080`），`api` 与 `worker` 均以非 root `datapilot` 用户运行。
 
 ---
 
-## 本地开发与测试
-
-### 后端（`apps/api`）
+## 测试、评测与安全验证
 
 ```bash
-# 1. 创建虚拟环境并安装依赖
-python3 -m venv apps/api/.venv
-apps/api/.venv/bin/pip install -e "apps/api[dev]"
-
-# 2. 数据库迁移（连接 Docker PostgreSQL）
-cd apps/api && ./.venv/bin/alembic upgrade head && cd ../..
-
-# 3. 代码检查与单元测试（默认临时 SQLite）
+# 1. 后端代码检查与全量测试（SQLite 快速验证）
 apps/api/.venv/bin/ruff check apps/api
 apps/api/.venv/bin/pytest -v apps/api/tests
 
-# 4. 真实 PostgreSQL 16 + MinIO 全量集成测试
-docker compose exec -T postgres psql -U datapilot -d postgres -c "CREATE DATABASE datapilot_test;"
+# 2. 真实 PostgreSQL 16 + MinIO 全量集成测试
 TEST_DATABASE_URL=postgresql+psycopg://datapilot:datapilot_dev_password@127.0.0.1:5432/datapilot_test \
 TEST_MINIO_INTEGRATION=1 \
 apps/api/.venv/bin/pytest -v apps/api/tests
-```
 
-### 前端（`apps/web`）
+# 3. 40 题 4 组消融实验与对比报告
+apps/api/.venv/bin/python scripts/eval/run_eval.py --run-ablations --out-dir scripts/eval/reports/ablations
+apps/api/.venv/bin/python scripts/eval/run_eval.py \
+  --compare scripts/eval/reports/ablations/baseline.json scripts/eval/reports/ablations/full_v15.json \
+  --markdown-out scripts/eval/reports/ablations/diff.md
 
-```bash
-pnpm --dir apps/web install
-pnpm --dir apps/web dev
-pnpm --dir apps/web typecheck
-pnpm --dir apps/web build
-```
+# 4. 实时容器环境端到端 E2E 冒烟验证（注册/Mailpit 激活/导入/规则指标/SSE 问数/QueryTrace/Staging 确认/清理）
+apps/api/.venv/bin/python scripts/verify_e2e_smoke.py
 
-### 安全基线检查
-
-```bash
+# 5. 前端类型检查、生产构建与安全基线检查
+./apps/web/node_modules/.bin/tsc --noEmit -p apps/web/tsconfig.json
+./apps/web/node_modules/.bin/vite build apps/web
 python3 scripts/check_security_baseline.py
 ```
 
@@ -141,28 +156,25 @@ DataPilot/
 ├── .github/workflows/ci.yml        # GitHub Actions CI（ruff、SQLite/PostgreSQL pytest、web build、安全检查）
 ├── apps/
 │   ├── api/
-│   │   ├── alembic/versions/       # 0001 平台基座 + 0002 数据集与语义迁移
+│   │   ├── Dockerfile              # 非 root Python 3.11 API/Worker 镜像
+│   │   ├── alembic/versions/       # 0001~0006 完整数据库迁移
 │   │   ├── app/
 │   │   │   ├── core/               # 配置、crypto、脱敏日志、存储封装、错误信封、安全与限流
 │   │   │   └── modules/            # identity / storage / datasets / semantics / workers / query / analysis / feedback / workspace / system
-│   │   └── tests/                  # 覆盖 AC-02~AC-58 关键场景的 37 项单测与集成测试
-│   └── web/                        # React + AntD 5 + ECharts 5 前端工作台与 API 客户端
+│   │   └── tests/                  # 覆盖 AC-01~AC-68 与异步 Worker 的完整单测与集成测试
+│   └── web/
+│       ├── Dockerfile              # 多阶段 Vite 构建 + Nginx 非 root 托管镜像
+│       └── src/                    # React + AntD 5 + ECharts 5 工作台、三步数据接入、对话/Trace、V1.5 语义管理
 ├── docs/
-│   ├── PRD_SDD_ANALYSIS.md         # PRD V1.4 / SDD V1.2 核心摘要与红线
-│   └── baseline/                   # PRD、SDD、决策冻结记录（D01-D13/P01-P10）、Backlog、验收矩阵（AC01-AC58）
-├── infra/postgres/init.sql         # PostgreSQL uuid-ossp / vector 扩展与 imported schema 初始化
-├── scripts/check_security_baseline.py
-├── .env.example
-├── docker-compose.yml
-└── package.json
+│   ├── PRD_SDD_ANALYSIS.md         # PRD / SDD 核心摘要与红线
+│   └── baseline/                   # PRD v1.5、SDD v1.3、决策冻结记录（D01-D17/P01-P10）、Backlog、验收矩阵（AC01-AC68）
+├── infra/
+│   ├── nginx/default.conf          # 生产 Nginx 配置（SPA 路由、SSE 代理无缓冲、上传限制）
+│   └── postgres/init.sql           # PostgreSQL uuid-ossp / vector 扩展与 imported schema 初始化
+├── scripts/
+│   ├── check_security_baseline.py  # 密钥/环境文件追踪安全门禁
+│   ├── verify_e2e_smoke.py         # 实时栈端到端 E2E 验证脚本
+│   └── eval/                       # UCI 真实数据 6D 评测与 4 组消融实验框架
+├── docker-compose.yml              # 本地开发环境全栈编排
+└── docker-compose.prod.yml         # 生产环境非 root 全栈编排
 ```
-
----
-
-## 基线文档索引
-
-- [PRD V1.4 & SDD V1.2 核心摘要与开发红线](docs/PRD_SDD_ANALYSIS.md)
-- [产品决策冻结记录（D-01～D-13 / P-01～P-10）](docs/baseline/DataPilot_决策冻结记录_D01-D13_P01-P10.md)
-- [开发 Backlog V1.1](docs/baseline/DataPilot_开发Backlog_V1.1.md)
-- [全量验收矩阵（AC-01～AC-58）](docs/baseline/DataPilot_验收矩阵_AC01-AC58.md)
-- [软件设计文档 SDD V1.2](docs/baseline/DataPilot_SDD_v1.2_软件设计文档.md)

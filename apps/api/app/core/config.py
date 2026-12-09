@@ -99,11 +99,41 @@ class Settings(BaseSettings):
     few_shot_max_k: int = 5
     result_cache_max_rows: int = 2000
 
-    # OpenAI-compatible LLM gateway (P3-02 / AC-39)
+    # OpenAI-compatible LLM & Embedding gateway (D-04 / D-10 / D-14 Alibaba Cloud Bailian defaults)
     llm_api_base: str = ""
     llm_api_key: str = ""
     llm_model: str = ""
+    llm_fast_model: str = ""
+    llm_strong_model: str = ""
     llm_timeout_seconds: int = 45
+    embedding_api_base: str = ""
+    embedding_api_key: str = ""
+    embedding_model: str = "text-embedding-v3"
+    embedding_dimensions: int = 1024
+    embedding_timeout_seconds: int = 30
+
+    # V1.5 Attribution & Sandbox Guardrails (D-16)
+    attribution_max_depth: int = 3
+    attribution_max_sqls: int = 12
+    sandbox_max_rows: int = 5000
+    sandbox_timeout_seconds: int = 5
+    sandbox_memory_mb: int = 256
+
+    @property
+    def resolved_fast_model(self) -> str:
+        return (self.llm_fast_model or self.llm_model).strip()
+
+    @property
+    def resolved_strong_model(self) -> str:
+        return (self.llm_strong_model or self.llm_model).strip()
+
+    @property
+    def resolved_embedding_api_base(self) -> str:
+        return (self.embedding_api_base or self.llm_api_base).strip()
+
+    @property
+    def resolved_embedding_api_key(self) -> str:
+        return (self.embedding_api_key or self.llm_api_key).strip()
 
     @property
     def cors_origins(self) -> List[str]:

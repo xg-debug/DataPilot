@@ -28,6 +28,7 @@ from app.modules.query.streaming.service import (
     get_result_rows,
     get_result_sql,
     get_session_detail,
+    get_turn_trace,
     list_sessions,
     list_turn_plan_versions,
     prepare_and_stream_clarification,
@@ -148,6 +149,16 @@ def cancel_query_endpoint(
     concurrency: Annotated[QueryConcurrencyManager, Depends(get_concurrency_manager)],
 ) -> dict:
     return cancel_query(db, owner_id=current_user.id, query_id=query_id, concurrency=concurrency)
+
+
+@router.get("/query/turns/{turn_id}/trace")
+def get_query_turn_trace_endpoint(
+    turn_id: str,
+    current_user: Annotated[AppUser, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    """Return owner-scoped end-to-end QueryTrace (D-14 / AC-60)."""
+    return get_turn_trace(db, owner_id=current_user.id, turn_id=turn_id)
 
 
 @router.get("/results/{result_id}")

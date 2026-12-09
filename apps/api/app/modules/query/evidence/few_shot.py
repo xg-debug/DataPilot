@@ -1,32 +1,19 @@
 from __future__ import annotations
 
-import re
 import uuid
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.modules.query.retrieval.embeddings import EmbeddingClient
+from app.modules.query.retrieval.hybrid_search import (
+    _extract_ngrams,
+    hybrid_retrieve,
+)
 from app.modules.query.schemas import ResolvedQueryPlan
 from app.modules.semantics.models import SqlExample
-
-_TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]")
-
-
-def _extract_ngrams(text: str) -> Set[str]:
-    cleaned = (text or "").strip().lower()
-    if not cleaned:
-        return set()
-    tokens: Set[str] = set()
-    for seg in re.findall(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]+", cleaned):
-        if re.fullmatch(r"[\u4e00-\u9fff]+", seg):
-            tokens.update(seg)
-            for i in range(len(seg) - 1):
-                tokens.add(seg[i : i + 2])
-        else:
-            tokens.add(seg)
-    return tokens
 
 
 def retrieve_few_shot_examples(
@@ -37,8 +24,10 @@ def retrieve_few_shot_examples(
     question: str,
     plan: Optional[ResolvedQueryPlan] = None,
     top_k: Optional[int] = None,
+    owner_id: Optional[uuid.UUID] = None,
+    embedding_client: Optional[EmbeddingClient] = None,
 ) -> List[Dict[str, Any]]:
-    """Retrieve strictly human-confirmed ACTIVE SQL examples scoped to dataset & dialect (AC-36/55)."""
+    """Retrieve strictly human-confirmed ACTIVE SQL examples via RRF hybrid search or lexical fallback (AC-36/55/61/63)."""
     settings = get_settings()
     limit_k = max(1, min(top_k or settings.few_shot_top_k, settings.few_shot_max_k))
     target_dialect = "mysql" if dialect == "mysql" else "postgresql"
@@ -54,6 +43,20 @@ def retrieve_few_shot_examples(
     if not candidates:
         return []
 
+    rrf_scores: Dict[str, float] = {}
+    if owner_id is not None:
+        retrieved = hybrid_retrieve(
+            db,
+            owner_id=owner_id,
+            dataset_id=dataset_id,
+            question=question,
+            dialect=target_dialect,
+            top_k_examples=limit_k,
+            embedding_client=embedding_client,
+        )
+        for item in retrieved.get("few_shot_examples", []):
+            rrf_scores[str(item["id"])] = float(item.get("rrf_score") or 0.0)
+
     q_grams = _extract_ngrams(question)
     metric_aliases = (
         {mr.alias.lower() for mr in plan.metric_refs if mr.alias} if plan is not None else set()
@@ -65,7 +68,7 @@ def retrieve_few_shot_examples(
         ex_grams = _extract_ngrams(ex_text)
         overlap = len(q_grams & ex_grams)
         union = max(1, len(q_grams | ex_grams))
-        score = overlap / union
+        score = rrf_scores.get(str(ex.id), 0.0) * 10.0 + (overlap / union)
         sql_low = ex.sql_text.lower()
         for alias in metric_aliases:
             if len(alias) >= 2 and (alias in ex_text.lower() or alias in sql_low):

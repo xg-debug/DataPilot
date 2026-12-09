@@ -25,6 +25,61 @@ export interface QueryClarificationPayload {
   status: string;
 }
 
+export interface DiagnosisNode {
+  node_id: string;
+  level: number;
+  node_type: 'metric' | 'factor' | 'dimension_slice';
+  name: string;
+  label: string;
+  dimension_field_id?: string | null;
+  dimension_label?: string | null;
+  base_value: number;
+  curr_value: number;
+  delta: number;
+  delta_pct: number | null;
+  contribution: number;
+  contribution_pct: number;
+  is_primary_driver: boolean;
+  sql_redacted: string;
+  execution_id: string;
+  children: DiagnosisNode[];
+}
+
+export interface DiagnosisTreePayload {
+  metric_id: string;
+  metric_name: string;
+  formula_type: string;
+  method: string;
+  base_period: string;
+  curr_period: string;
+  sql_count: number;
+  max_depth_reached: number;
+  summary: string;
+  root: DiagnosisNode;
+}
+
+export interface SandboxSummaryPayload {
+  analysis_kind: string;
+  summary: string;
+  input_rows: number;
+  output_rows: number;
+  duration_ms: number;
+}
+
+export interface QueryTraceDto {
+  trace_id: string;
+  turn_id: string;
+  attempt_id: string | null;
+  routed_agent: string;
+  intent: Record<string, unknown>;
+  model_tier_usage: Record<string, unknown>;
+  retrieved_evidence: Record<string, unknown>;
+  node_statuses: Record<string, { status: string; detail?: string | null }>;
+  diagnosis_tree: DiagnosisTreePayload | null;
+  sandbox_summary: SandboxSummaryPayload | null;
+  total_duration_ms: number | null;
+}
+
 export interface QueryResultPayload {
   turn_id: string;
   attempt_id?: string;
@@ -45,6 +100,8 @@ export interface QueryResultPayload {
   plan_version: number;
   is_temporary_metric: boolean;
   basis?: string[];
+  diagnosis_tree?: DiagnosisTreePayload | null;
+  sandbox_summary?: SandboxSummaryPayload | null;
 }
 
 export type PlanPatchOpType =
@@ -83,6 +140,13 @@ export interface QueryPlanVersionSnapshot {
 export interface QueryStreamHandlers {
   onStage?: (data: { turn_id: string; attempt_id: string; stage: string; progress: number }) => void;
   onClarification?: (data: QueryClarificationPayload) => void;
+  onAttributionNode?: (data: { turn_id: string; attempt_id: string; node: DiagnosisNode }) => void;
+  onSandboxCompleted?: (data: {
+    turn_id: string;
+    attempt_id: string;
+    sandbox_summary: SandboxSummaryPayload;
+  }) => void;
+  onTraceSummary?: (data: QueryTraceDto) => void;
   onResult?: (data: QueryResultPayload) => void;
   onCancelled?: (data: { turn_id: string; attempt_id?: string; status: string }) => void;
   onError?: (data: { turn_id?: string; error_code: string; message: string }) => void;
@@ -116,6 +180,8 @@ export interface QuerySessionTurnDto {
     answer_text: string | null;
     status: string;
   } | null;
+  diagnosis_tree?: DiagnosisTreePayload | null;
+  sandbox_summary?: SandboxSummaryPayload | null;
   result: {
     result_id: string;
     execution_id: string | null;
@@ -215,6 +281,9 @@ async function consumePostSse(
     const data = JSON.parse(dataParts.join('\n')) as Record<string, unknown>;
     if (eventName === 'stage') handlers.onStage?.(data as never);
     else if (eventName === 'clarification') handlers.onClarification?.(data as never);
+    else if (eventName === 'attribution.node') handlers.onAttributionNode?.(data as never);
+    else if (eventName === 'sandbox.completed') handlers.onSandboxCompleted?.(data as never);
+    else if (eventName === 'trace.summary') handlers.onTraceSummary?.(data as never);
     else if (eventName === 'result') handlers.onResult?.(data as never);
     else if (eventName === 'cancelled') handlers.onCancelled?.(data as never);
     else if (eventName === 'error') handlers.onError?.(data as never);
@@ -352,4 +421,8 @@ export async function listExportJobs(): Promise<{ items: ExportJobItem[]; total:
 
 export async function getExportJob(exportId: string): Promise<ExportJobItem> {
   return apiFetch(`/api/v1/exports/${exportId}`);
+}
+
+export async function getQueryTurnTrace(turnId: string): Promise<QueryTraceDto> {
+  return apiFetch<QueryTraceDto>(`/api/v1/query/turns/${turnId}/trace`);
 }

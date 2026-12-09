@@ -1,8 +1,8 @@
-# DataPilot V1.0 · 产品决策冻结记录
+# DataPilot V1.0 / V1.5 · 产品决策冻结记录
 
-> 冻结日期：2026-11-21  
-> 状态：**D-01～D-13、P-01～P-10 全部确认**；不是功能已上线声明。  
-> 关联文件：PRD V1.4、SDD V1.2、Backlog V1.1。
+> 冻结日期：2026-11-21（V1.0 基线）｜2026-12-02（V1.5 扩展基线）  
+> 状态：**D-01～D-13、P-01～P-10、D-14～D-17 全部确认**；不是功能已上线声明。  
+> 关联文件：PRD V1.4 / V1.5、SDD V1.2 / V1.3、Backlog V1.1 / V1.2、验收矩阵 AC-01～AC-68。
 
 ## 1. 原有 D 项正式基线
 
@@ -53,3 +53,23 @@
 | P-10 / D-06/D-09 | 100MB 初值 vs 未锁定吞吐 | 初值非最终容量保证；其他上限配置化，压测后调整 | 一致 |
 
 **核查结论：无阻断性冲突。** 实施上仍需验证邮件服务、token 时效、数据版本租约、Excel/MySQL 导出策略、具体配额等，属于工程参数，不应反推为产品需求尚未确认。
+
+---
+
+## 4. V1.5 扩展决策基线（D-14～D-17，2026-12-02）
+
+| 编号 | 主题 | 最终规则 | FR | 任务 |
+|---|---|---|---|---|
+| D-14 | 多 Agent 协同、百炼轻重模型分层与全链路 Trace | 入口 `IntentAgent` 单次轻模型输出标准化 JSON 意图包（识别 `data_query` / `attribution` / `deep_analysis` / `clarify`，失败自动降级规则解析）+ `Supervisor` 路由至 `QueryAgent` / `AnalysisAgent` + `Harness` 统一预算守卫；平台默认采用阿里云百炼 OpenAI-compatible 接口配置轻模型（推荐 `qwen-turbo`）、强模型（推荐 `qwen-plus`）与统一 Embedding 模型（推荐 `text-embedding-v3`，维度配置化锁定），同时保持 OpenAI-compatible 供应商可替换性与 D-04（用户不自带 Key）；全链路写入 `query_trace` 记录耗时、模型档位、Token 与检索命中 | FR-04/10 | P7-01 |
+| D-15 | `pgvector` 混合检索、表级口径规则与 Staging 审核飞轮 | 基于 PostgreSQL `pgvector` + 词面检索实现 RRF 融合重排，覆盖 Schema Linking 表/字段剪枝、指标/术语召回与 Few-shot 召回；新增表级强制口径规则 `semantic_rule`（`DRAFT -> ACTIVE` 人工审核生效）；高置信/用户认可对话 SQL 可进入 `sql_example` 的 Staging 待审核队列，仍严格遵守 P-06 须人工确认后才入库参与检索 | FR-03/08/13 | P7-02/P7-03 |
+| D-16 | 声明式指标拆解、波动归因诊断树与受限 Python 沙箱 | `metric_definition` 扩展声明式拆解公式（乘法漏斗/加法维度/比率），乘法型强制符号恒等式校验；归因引擎采用 LMDI + 边界退化连环替代（Shapley 均值）递归下钻（`max_depth <= 3`、每层 Top-2 剪枝、子查询全过 `SqlGuard`）；`AnalysisAgent` 二次统计通过 AST 白名单 + 无网子进程隔离沙箱（`<= 5000` 行输入、内存/CPU/超时硬限）执行 | FR-03/11/12 | P7-04/P7-05 |
+| D-17 | 6D 意图感知评测体系与 7 节点失败归因 | P6-01 升级为消费 SSE/`query_trace` 的 `EvalTrace` Harness，执行 6D 评分（D1 归因因子命中、D2 诊断树结构、D3 工具轨迹、D4 结论质量 LLM-as-Judge、D5 SQL 正确性与安全、D6 忠实度防幻觉）+ 意图感知权重 + 7 节点失败根因定位（`intent`/`retrieval`/`plan`/`sql_guard`/`execution`/`attribution`/`synthesis`）+ `badcases/` 自动归档 + `--compare` 消融回归对比 | FR-04/05/11/12 | P6-01/P7-06 |
+
+### V1.5 冲突核查表
+
+| 核查点 | 潜在冲突点 | 统一解释与约束 | 结果 |
+|---|---|---|---|
+| D-14 vs D-04/D-10 | 轻重模型分层是否开放用户自配 API Key | 仍由平台统一通过服务端配置百炼/OpenAI-compatible 通道与模型档位，普通用户不填 Key、不自选 Embedding | 一致 |
+| D-15 vs P-06 | 对话 SQL 自动进入 Staging 队列是否等于自动生效 | 进入队列状态为 `DRAFT`，绝不直接入库或向量化；必须人工确认变为 `ACTIVE` 后方可参与检索 | 一致 |
+| D-16 vs P-04/SQL 安全红线 | Python 沙箱与归因下钻多条 SQL 是否绕过只读门禁 | 归因每条子查询均过 `SqlGuard` 与租户鉴权；沙箱仅消费已执行授权的 `<= 5000` 行结果且禁止文件/网络与任意库连接 | 一致 |
+| D-16 vs D-06 | 递归归因下钻与沙箱执行导致资源失控 | 受 `Harness` 与 D-06 可配置预算强制约束（`ATTRIBUTION_MAX_DEPTH=3`、`ATTRIBUTION_MAX_SQLS=12`、`SANDBOX_TIMEOUT_SECONDS=5`） | 一致 |

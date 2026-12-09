@@ -22,6 +22,13 @@ class AggregationType(str, Enum):
     MIN = "MIN"
 
 
+class FormulaType(str, Enum):
+    SIMPLE = "SIMPLE"
+    MULTIPLICATIVE = "MULTIPLICATIVE"
+    ADDITIVE = "ADDITIVE"
+    RATIO = "RATIO"
+
+
 class RelationCardinality(str, Enum):
     ONE_TO_ONE = "1:1"
     ONE_TO_MANY = "1:N"
@@ -88,6 +95,9 @@ class MetricUpsertRequest(BaseModel):
     aggregation: AggregationType
     field_id: Optional[str] = Field(default=None, max_length=64)
     filters: List[MetricFilterSpec] = Field(default_factory=list)
+    formula_type: FormulaType = FormulaType.SIMPLE
+    decomposition: Optional[dict[str, Any]] = None
+    attribution_dimensions: List[dict[str, Any]] = Field(default_factory=list)
     default_time_field_id: Optional[str] = Field(default=None, max_length=64)
     status: SemanticStatus = SemanticStatus.DRAFT
 
@@ -100,8 +110,20 @@ class MetricPatchRequest(BaseModel):
     aggregation: Optional[AggregationType] = None
     field_id: Optional[str] = Field(default=None, max_length=64)
     filters: Optional[List[MetricFilterSpec]] = None
+    formula_type: Optional[FormulaType] = None
+    decomposition: Optional[dict[str, Any]] = None
+    attribution_dimensions: Optional[List[dict[str, Any]]] = None
     default_time_field_id: Optional[str] = Field(default=None, max_length=64)
     status: Optional[SemanticStatus] = None
+
+
+class MetricFormulaDraftRequest(BaseModel):
+    """Request AI/heuristic draft of a declarative metric decomposition formula (FR-11)."""
+
+    model_config = ConfigDict(extra="forbid")
+    table_id: str = Field(..., min_length=1, max_length=64)
+    metric_name: str = Field(default="", max_length=120)
+    total_field_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class JoinKeyPair(BaseModel):
@@ -148,4 +170,41 @@ class SqlExamplePatchRequest(BaseModel):
     business_note: Optional[str] = Field(default=None, max_length=2000)
     dependency_field_ids: Optional[List[str]] = None
     human_confirmed: Optional[bool] = None
+    status: Optional[SemanticStatus] = None
+
+
+class StageSqlFromTurnRequest(BaseModel):
+    """Submit a succeeded turn's SQL into the DRAFT Staging queue for human confirmation (D-15 / AC-63)."""
+
+    model_config = ConfigDict(extra="forbid")
+    turn_id: str = Field(..., min_length=1, max_length=64)
+    business_note: str = Field(default="", max_length=2000)
+
+
+class SqlExampleConfirmRequest(BaseModel):
+    """Explicit human confirmation promoting a DRAFT/Staging SQL example into ACTIVE retrieval."""
+
+    model_config = ConfigDict(extra="forbid")
+    business_note: Optional[str] = Field(default=None, max_length=2000)
+    question: Optional[str] = Field(default=None, min_length=1, max_length=2000)
+
+
+class RuleUpsertRequest(BaseModel):
+    """Create a table-scoped mandatory business filter rule (FR-13 / AC-62)."""
+
+    model_config = ConfigDict(extra="forbid")
+    table_id: str = Field(..., min_length=1, max_length=64)
+    name: str = Field(..., min_length=1, max_length=120)
+    description: str = Field(default="", max_length=2000)
+    filter_spec: List[MetricFilterSpec] = Field(..., min_length=1)
+    status: SemanticStatus = SemanticStatus.DRAFT
+
+
+class RulePatchRequest(BaseModel):
+    """Update a table-scoped business filter rule."""
+
+    model_config = ConfigDict(extra="forbid")
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    description: Optional[str] = Field(default=None, max_length=2000)
+    filter_spec: Optional[List[MetricFilterSpec]] = Field(default=None, min_length=1)
     status: Optional[SemanticStatus] = None

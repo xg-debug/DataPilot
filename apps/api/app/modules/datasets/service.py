@@ -15,7 +15,9 @@ from app.core.errors import AppError, ErrorCode
 from app.core.storage import ObjectStorage, StorageObjectNotFoundError, build_owner_object_key
 from app.modules.datasets.file_parser import (
     ColumnType,
+    ParsedFileResult,
     ParsedTable,
+    check_file_extension_and_size,
     detect_sensitive_reason,
     parse_file_strict,
     preview_file,
@@ -27,7 +29,11 @@ from app.modules.datasets.models import (
     DatasetVersion,
     Datasource,
 )
-from app.modules.datasets.mysql_inspector import IntrospectedTable, MySQLInspector
+from app.modules.datasets.mysql_inspector import (
+    IntrospectedTable,
+    MySQLInspector,
+    serialize_introspected_table,
+)
 from app.modules.datasets.physical_store import (
     drop_physical_tables,
     materialize_version_tables,
@@ -41,6 +47,7 @@ from app.modules.datasets.schemas import DatasetCreateRequest, DatasourceCreateR
 from app.modules.datasets.versioning import reclaim_retired_versions
 from app.modules.semantics.models import TableRelation
 from app.modules.workers.events import TaskEventBus
+from app.modules.workers.models import BackgroundTask
 from app.modules.workers.service import create_background_task, update_task_progress
 
 
@@ -290,6 +297,41 @@ def delete_datasource(db: Session, *, owner_id: uuid.UUID, datasource_id: str) -
     return {"deleted": True, "datasource_id": str(parsed_id)}
 
 
+def list_datasource_tables(
+    db: Session,
+    *,
+    owner_id: uuid.UUID,
+    datasource_id: str,
+    inspector: MySQLInspector,
+    settings: Optional[Settings] = None,
+) -> Dict[str, Any]:
+    """Introspect live tables and columns for an existing owned MySQL datasource."""
+    ds = get_owned_datasource(db, owner_id, datasource_id)
+    password = decrypt_secret(ds.config_ciphertext, settings or get_settings())
+    try:
+        tables = inspector.introspect_schema(
+            host=ds.host,
+            port=ds.port,
+            database=ds.database_name,
+            username=ds.username,
+            password=password,
+        )
+    except AppError:
+        ds.status = "ERROR"
+        ds.last_checked_at = datetime.now(timezone.utc)
+        db.commit()
+        raise
+
+    ds.status = "CONNECTED"
+    ds.last_checked_at = datetime.now(timezone.utc)
+    db.commit()
+    return {
+        "datasource_id": str(ds.id),
+        "database": ds.database_name,
+        "items": [serialize_introspected_table(t) for t in tables],
+    }
+
+
 def _parse_json_list_param(raw: Optional[str]) -> Optional[List[str]]:
     if not raw or not raw.strip():
         return None
@@ -389,6 +431,145 @@ def _parsed_tables_to_specs(
     return specs
 
 
+def _build_file_import_summary(parsed: ParsedFileResult) -> Dict[str, Any]:
+    return {
+        "source_type": parsed.source_type,
+        "detected_encoding": parsed.detected_encoding,
+        "table_count": len(parsed.tables),
+        "total_rows": parsed.total_rows,
+        "skipped_empty_rows": parsed.skipped_empty_rows,
+        "error_rows": 0,
+    }
+
+
+def _materialize_new_file_dataset(
+    db: Session,
+    *,
+    owner_id: uuid.UUID,
+    dataset_id: uuid.UUID,
+    name: str,
+    description: str,
+    timezone_name: str,
+    raw_object_key: str,
+    parsed: ParsedFileResult,
+) -> tuple[Dataset, DatasetVersion, Dict[str, Any], List[Dict[str, str]]]:
+    engine = db.get_bind()
+    manifest = materialize_version_tables(engine, dataset_id, 1, parsed.tables)
+    now = datetime.now(timezone.utc)
+    import_summary = _build_file_import_summary(parsed)
+
+    dataset = Dataset(
+        id=dataset_id,
+        owner_id=owner_id,
+        name=name.strip(),
+        description=description.strip()
+        or f"严格导入 {parsed.source_type}（{len(parsed.tables)} 张表，跳过全空行 {parsed.skipped_empty_rows} 行）",
+        source_type=parsed.source_type,
+        schema_revision=1,
+        semantic_revision=1,
+        timezone=timezone_name,
+        status="AVAILABLE",
+        import_summary_json=import_summary,
+    )
+    db.add(dataset)
+    db.flush()
+
+    physical_schema = manifest[0]["physical_schema"] if manifest else "imported"
+    version = DatasetVersion(
+        id=uuid.uuid4(),
+        dataset_id=dataset.id,
+        revision=1,
+        physical_schema=physical_schema,
+        status="ACTIVE",
+        source_object_key=raw_object_key,
+        tables_manifest_json=manifest,
+        skipped_empty_rows=parsed.skipped_empty_rows,
+        row_count=parsed.total_rows,
+        committed_at=now,
+    )
+    db.add(version)
+    db.flush()
+
+    dataset.active_version_id = version.id
+    specs = _parsed_tables_to_specs(parsed.tables, manifest)
+    apply_schema_sync_and_invalidate(
+        db,
+        dataset,
+        specs,
+        version_id=version.id,
+        active_revision=1,
+    )
+    return dataset, version, import_summary, manifest
+
+
+def _apply_cow_replace_dataset(
+    db: Session,
+    *,
+    dataset: Dataset,
+    raw_object_key: str,
+    parsed: ParsedFileResult,
+) -> tuple[DatasetVersion, int, Dict[str, Any], List[Dict[str, str]]]:
+    max_rev = int(
+        db.scalar(
+            select(func.max(DatasetVersion.revision)).where(DatasetVersion.dataset_id == dataset.id)
+        )
+        or 0
+    )
+    next_rev = max_rev + 1
+    engine = db.get_bind()
+    manifest = materialize_version_tables(engine, dataset.id, next_rev, parsed.tables)
+    now = datetime.now(timezone.utc)
+
+    if dataset.active_version_id is not None:
+        prev_ver = db.scalar(
+            select(DatasetVersion).where(DatasetVersion.id == dataset.active_version_id)
+        )
+        if prev_ver is not None and prev_ver.status == "ACTIVE":
+            prev_ver.status = "RETIRED"
+            prev_ver.retired_at = now
+
+    physical_schema = manifest[0]["physical_schema"] if manifest else "imported"
+    new_version = DatasetVersion(
+        id=uuid.uuid4(),
+        dataset_id=dataset.id,
+        revision=next_rev,
+        physical_schema=physical_schema,
+        status="ACTIVE",
+        source_object_key=raw_object_key,
+        tables_manifest_json=manifest,
+        skipped_empty_rows=parsed.skipped_empty_rows,
+        row_count=parsed.total_rows,
+        committed_at=now,
+    )
+    db.add(new_version)
+    db.flush()
+
+    import_summary = _build_file_import_summary(parsed)
+    dataset.active_version_id = new_version.id
+    dataset.import_summary_json = import_summary
+    dataset.updated_at = now
+
+    specs = _parsed_tables_to_specs(parsed.tables, manifest)
+    schema_diff = apply_schema_sync_and_invalidate(
+        db,
+        dataset,
+        specs,
+        version_id=new_version.id,
+        active_revision=next_rev,
+    )
+    if (
+        schema_diff["invalidated_metrics"]
+        or schema_diff["invalidated_relations"]
+        or schema_diff["invalidated_terms"]
+        or schema_diff["invalidated_examples"]
+    ):
+        dataset.status = "NEEDS_REPAIR"
+    else:
+        dataset.status = "AVAILABLE"
+
+    return new_version, next_rev, schema_diff, manifest
+
+
 def import_file_dataset(
     db: Session,
     *,
@@ -418,7 +599,6 @@ def import_file_dataset(
     )
 
     dataset_id = uuid.uuid4()
-    version_id = uuid.uuid4()
     raw_object_key = build_owner_object_key(owner_id, "uploads", uuid.uuid4(), filename)
     storage.put_object(
         object_key=raw_object_key,
@@ -430,57 +610,15 @@ def import_file_dataset(
     manifest: List[Dict[str, str]] = []
     engine = db.get_bind()
     try:
-        manifest = materialize_version_tables(engine, dataset_id, 1, parsed.tables)
-        now = datetime.now(timezone.utc)
-        import_summary = {
-            "source_type": parsed.source_type,
-            "detected_encoding": parsed.detected_encoding,
-            "table_count": len(parsed.tables),
-            "total_rows": parsed.total_rows,
-            "skipped_empty_rows": parsed.skipped_empty_rows,
-            "error_rows": 0,
-        }
-
-        dataset = Dataset(
-            id=dataset_id,
-            owner_id=owner_id,
-            name=name.strip(),
-            description=description.strip()
-            or f"严格导入 {parsed.source_type}（{len(parsed.tables)} 张表，跳过全空行 {parsed.skipped_empty_rows} 行）",
-            source_type=parsed.source_type,
-            schema_revision=1,
-            semantic_revision=1,
-            timezone=timezone_name,
-            status="AVAILABLE",
-            import_summary_json=import_summary,
-        )
-        db.add(dataset)
-        db.flush()
-
-        physical_schema = manifest[0]["physical_schema"] if manifest else "imported"
-        version = DatasetVersion(
-            id=version_id,
-            dataset_id=dataset.id,
-            revision=1,
-            physical_schema=physical_schema,
-            status="ACTIVE",
-            source_object_key=raw_object_key,
-            tables_manifest_json=manifest,
-            skipped_empty_rows=parsed.skipped_empty_rows,
-            row_count=parsed.total_rows,
-            committed_at=now,
-        )
-        db.add(version)
-        db.flush()
-
-        dataset.active_version_id = version.id
-        specs = _parsed_tables_to_specs(parsed.tables, manifest)
-        apply_schema_sync_and_invalidate(
+        dataset, version, import_summary, manifest = _materialize_new_file_dataset(
             db,
-            dataset,
-            specs,
-            version_id=version.id,
-            active_revision=1,
+            owner_id=owner_id,
+            dataset_id=dataset_id,
+            name=name,
+            description=description,
+            timezone_name=timezone_name,
+            raw_object_key=raw_object_key,
+            parsed=parsed,
         )
 
         task, _ = create_background_task(
@@ -513,6 +651,200 @@ def import_file_dataset(
             storage.delete_object(raw_object_key)
         except StorageObjectNotFoundError:
             pass
+        raise
+
+
+def enqueue_async_file_import(
+    db: Session,
+    *,
+    owner_id: uuid.UUID,
+    name: str,
+    description: str,
+    timezone_name: str,
+    filename: str,
+    raw_bytes: bytes,
+    content_type: str,
+    csv_encoding: Optional[str],
+    selected_sheets_raw: Optional[str],
+    column_types_raw: Optional[str],
+    storage: ObjectStorage,
+    event_bus: TaskEventBus,
+    settings: Optional[Settings] = None,
+) -> Dict[str, Any]:
+    """Upload raw file to private MinIO and enqueue async Celery dataset import task (P7-07)."""
+    cfg = settings or get_settings()
+    check_file_extension_and_size(filename, raw_bytes, cfg)
+    raw_object_key = build_owner_object_key(owner_id, "uploads", uuid.uuid4(), filename)
+    storage.put_object(
+        object_key=raw_object_key,
+        data=raw_bytes,
+        content_type=content_type or "application/octet-stream",
+        metadata={"owner_id": str(owner_id), "mode": "async_import"},
+    )
+    try:
+        task, _ = create_background_task(
+            db,
+            event_bus,
+            owner_id=owner_id,
+            task_type="IMPORT_DATASET",
+            payload_json={
+                "owner_id": str(owner_id),
+                "raw_object_key": raw_object_key,
+                "filename": filename,
+                "content_type": content_type or "application/octet-stream",
+                "name": name.strip(),
+                "description": description.strip(),
+                "timezone": timezone_name,
+                "csv_encoding": csv_encoding,
+                "selected_sheets_raw": selected_sheets_raw,
+                "column_types_raw": column_types_raw,
+            },
+            stage_message="已接收文件，等待后台导入执行",
+        )
+    except Exception:
+        try:
+            storage.delete_object(raw_object_key)
+        except StorageObjectNotFoundError:
+            pass
+        raise
+    return {
+        "task_id": str(task.id),
+        "status": task.status,
+        "task_type": task.task_type,
+        "async_mode": True,
+    }
+
+
+def execute_async_file_import(
+    db: Session,
+    *,
+    task_id: str,
+    storage: ObjectStorage,
+    event_bus: TaskEventBus,
+    settings: Optional[Settings] = None,
+) -> Dict[str, Any]:
+    """Execute queued Excel/CSV import in Celery worker with strict validation and cleanup."""
+    cfg = settings or get_settings()
+    parsed_task_id = parse_uuid(task_id, ErrorCode.NOT_FOUND, "后台任务不存在。")
+    task = db.scalar(select(BackgroundTask).where(BackgroundTask.id == parsed_task_id))
+    if task is None:
+        return {"task_id": task_id, "status": "SKELETON"}
+    if task.status == "CANCELLED":
+        return {"task_id": task_id, "status": "CANCELLED"}
+
+    payload = dict(task.payload_json or {})
+    raw_object_key = str(payload.get("raw_object_key") or "")
+    filename = str(payload.get("filename") or "")
+    owner_id = uuid.UUID(str(payload.get("owner_id") or task.owner_id))
+
+    manifest: List[Dict[str, str]] = []
+    engine = db.get_bind()
+    try:
+        update_task_progress(
+            db,
+            event_bus,
+            parsed_task_id,
+            status_value="RUNNING",
+            progress=15,
+            stage_message="正在从私有存储读取文件",
+        )
+        raw_bytes, _ctype = storage.get_object(raw_object_key)
+
+        update_task_progress(
+            db,
+            event_bus,
+            parsed_task_id,
+            status_value="RUNNING",
+            progress=40,
+            stage_message="正在执行严格格式与类型校验",
+        )
+        parsed = parse_file_strict(
+            filename=filename,
+            raw_bytes=raw_bytes,
+            csv_encoding=payload.get("csv_encoding"),
+            selected_sheets=_parse_json_list_param(payload.get("selected_sheets_raw")),
+            column_types=_parse_json_dict_param(payload.get("column_types_raw")),
+            settings=cfg,
+        )
+
+        update_task_progress(
+            db,
+            event_bus,
+            parsed_task_id,
+            status_value="RUNNING",
+            progress=75,
+            stage_message="正在写入版本化物理表与元数据",
+        )
+        dataset_id = uuid.uuid4()
+        dataset, version, import_summary, manifest = _materialize_new_file_dataset(
+            db,
+            owner_id=owner_id,
+            dataset_id=dataset_id,
+            name=str(payload.get("name") or filename),
+            description=str(payload.get("description") or ""),
+            timezone_name=str(payload.get("timezone") or "Asia/Shanghai"),
+            raw_object_key=raw_object_key,
+            parsed=parsed,
+        )
+        task_row = db.scalar(select(BackgroundTask).where(BackgroundTask.id == parsed_task_id))
+        if task_row is not None:
+            task_row.dataset_id = dataset.id
+            db.commit()
+
+        result_payload = {
+            "dataset_id": str(dataset.id),
+            "version_id": str(version.id),
+            **import_summary,
+        }
+        update_task_progress(
+            db,
+            event_bus,
+            parsed_task_id,
+            status_value="SUCCEEDED",
+            progress=100,
+            stage_message="严格导入完成",
+            result_json=result_payload,
+        )
+        return {"task_id": task_id, "status": "SUCCEEDED", **result_payload}
+    except AppError as exc:
+        db.rollback()
+        if manifest:
+            drop_physical_tables(engine, manifest_entries=manifest)
+        if raw_object_key:
+            try:
+                storage.delete_object(raw_object_key)
+            except StorageObjectNotFoundError:
+                pass
+        update_task_progress(
+            db,
+            event_bus,
+            parsed_task_id,
+            status_value="FAILED",
+            progress=100,
+            stage_message="后台导入校验失败",
+            error_code=exc.code,
+            error_message=exc.message,
+        )
+        return {"task_id": task_id, "status": "FAILED", "error_code": exc.code}
+    except Exception as exc:
+        db.rollback()
+        if manifest:
+            drop_physical_tables(engine, manifest_entries=manifest)
+        if raw_object_key:
+            try:
+                storage.delete_object(raw_object_key)
+            except StorageObjectNotFoundError:
+                pass
+        update_task_progress(
+            db,
+            event_bus,
+            parsed_task_id,
+            status_value="FAILED",
+            progress=100,
+            stage_message="后台导入执行失败",
+            error_code=ErrorCode.TASK_FAILED,
+            error_message=f"后台导入失败（{type(exc).__name__}）",
+        )
         raise
 
 
@@ -550,80 +882,23 @@ def replace_file_dataset(
         settings=cfg,
     )
 
-    max_rev = int(
-        db.scalar(
-            select(func.max(DatasetVersion.revision)).where(DatasetVersion.dataset_id == dataset.id)
-        )
-        or 0
-    )
-    next_rev = max_rev + 1
     raw_object_key = build_owner_object_key(owner_id, "uploads", uuid.uuid4(), filename)
     storage.put_object(
         object_key=raw_object_key,
         data=raw_bytes,
         content_type=content_type or "application/octet-stream",
-        metadata={"owner_id": str(owner_id), "dataset_id": str(dataset.id), "revision": str(next_rev)},
+        metadata={"owner_id": str(owner_id), "dataset_id": str(dataset.id)},
     )
 
     engine = db.get_bind()
     manifest: List[Dict[str, str]] = []
     try:
-        manifest = materialize_version_tables(engine, dataset.id, next_rev, parsed.tables)
-        now = datetime.now(timezone.utc)
-
-        if dataset.active_version_id is not None:
-            prev_ver = db.scalar(
-                select(DatasetVersion).where(DatasetVersion.id == dataset.active_version_id)
-            )
-            if prev_ver is not None and prev_ver.status == "ACTIVE":
-                prev_ver.status = "RETIRED"
-                prev_ver.retired_at = now
-
-        physical_schema = manifest[0]["physical_schema"] if manifest else "imported"
-        new_version = DatasetVersion(
-            id=uuid.uuid4(),
-            dataset_id=dataset.id,
-            revision=next_rev,
-            physical_schema=physical_schema,
-            status="ACTIVE",
-            source_object_key=raw_object_key,
-            tables_manifest_json=manifest,
-            skipped_empty_rows=parsed.skipped_empty_rows,
-            row_count=parsed.total_rows,
-            committed_at=now,
-        )
-        db.add(new_version)
-        db.flush()
-
-        import_summary = {
-            "source_type": parsed.source_type,
-            "detected_encoding": parsed.detected_encoding,
-            "table_count": len(parsed.tables),
-            "total_rows": parsed.total_rows,
-            "skipped_empty_rows": parsed.skipped_empty_rows,
-            "error_rows": 0,
-        }
-        dataset.active_version_id = new_version.id
-        dataset.import_summary_json = import_summary
-        dataset.updated_at = now
-
-        specs = _parsed_tables_to_specs(parsed.tables, manifest)
-        schema_diff = apply_schema_sync_and_invalidate(
+        new_version, next_rev, schema_diff, manifest = _apply_cow_replace_dataset(
             db,
-            dataset,
-            specs,
-            version_id=new_version.id,
-            active_revision=next_rev,
+            dataset=dataset,
+            raw_object_key=raw_object_key,
+            parsed=parsed,
         )
-        if (
-            schema_diff["invalidated_metrics"]
-            or schema_diff["invalidated_relations"]
-            or schema_diff["invalidated_terms"]
-            or schema_diff["invalidated_examples"]
-        ):
-            dataset.status = "NEEDS_REPAIR"
-        else:
-            dataset.status = "AVAILABLE"
 
         task, _ = create_background_task(
             db,
@@ -665,6 +940,192 @@ def replace_file_dataset(
             storage.delete_object(raw_object_key)
         except StorageObjectNotFoundError:
             pass
+        raise
+
+
+def enqueue_async_file_replace(
+    db: Session,
+    *,
+    owner_id: uuid.UUID,
+    dataset_id: str,
+    filename: str,
+    raw_bytes: bytes,
+    content_type: str,
+    csv_encoding: Optional[str],
+    selected_sheets_raw: Optional[str],
+    column_types_raw: Optional[str],
+    storage: ObjectStorage,
+    event_bus: TaskEventBus,
+    settings: Optional[Settings] = None,
+) -> Dict[str, Any]:
+    """Upload replacement file to MinIO and enqueue async CoW replace task (P7-07)."""
+    cfg = settings or get_settings()
+    dataset = get_owned_dataset(db, owner_id, dataset_id)
+    if dataset.source_type not in {"EXCEL", "CSV"}:
+        raise AppError(
+            code=ErrorCode.VALIDATION_ERROR,
+            message="仅 Excel / CSV 数据集支持文件原子替换。",
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+    check_file_extension_and_size(filename, raw_bytes, cfg)
+    raw_object_key = build_owner_object_key(owner_id, "uploads", uuid.uuid4(), filename)
+    storage.put_object(
+        object_key=raw_object_key,
+        data=raw_bytes,
+        content_type=content_type or "application/octet-stream",
+        metadata={"owner_id": str(owner_id), "dataset_id": str(dataset.id), "mode": "async_replace"},
+    )
+    try:
+        task, _ = create_background_task(
+            db,
+            event_bus,
+            owner_id=owner_id,
+            dataset_id=dataset.id,
+            task_type="REPLACE_DATASET",
+            payload_json={
+                "owner_id": str(owner_id),
+                "dataset_id": str(dataset.id),
+                "raw_object_key": raw_object_key,
+                "filename": filename,
+                "content_type": content_type or "application/octet-stream",
+                "csv_encoding": csv_encoding,
+                "selected_sheets_raw": selected_sheets_raw,
+                "column_types_raw": column_types_raw,
+            },
+            stage_message="已接收新版本文件，等待后台原子替换",
+        )
+    except Exception:
+        try:
+            storage.delete_object(raw_object_key)
+        except StorageObjectNotFoundError:
+            pass
+        raise
+    return {
+        "task_id": str(task.id),
+        "dataset_id": str(dataset.id),
+        "status": task.status,
+        "task_type": task.task_type,
+        "async_mode": True,
+    }
+
+
+def execute_async_file_replace(
+    db: Session,
+    *,
+    task_id: str,
+    storage: ObjectStorage,
+    event_bus: TaskEventBus,
+    settings: Optional[Settings] = None,
+) -> Dict[str, Any]:
+    """Execute queued Copy-on-Write dataset replacement in Celery worker, preserving V1 on failure."""
+    cfg = settings or get_settings()
+    parsed_task_id = parse_uuid(task_id, ErrorCode.NOT_FOUND, "后台任务不存在。")
+    task = db.scalar(select(BackgroundTask).where(BackgroundTask.id == parsed_task_id))
+    if task is None:
+        return {"task_id": task_id, "status": "SKELETON"}
+    if task.status == "CANCELLED":
+        return {"task_id": task_id, "status": "CANCELLED"}
+
+    payload = dict(task.payload_json or {})
+    raw_object_key = str(payload.get("raw_object_key") or "")
+    filename = str(payload.get("filename") or "")
+    owner_id = uuid.UUID(str(payload.get("owner_id") or task.owner_id))
+    dataset_id = str(payload.get("dataset_id") or task.dataset_id or "")
+
+    manifest: List[Dict[str, str]] = []
+    engine = db.get_bind()
+    try:
+        update_task_progress(
+            db,
+            event_bus,
+            parsed_task_id,
+            status_value="RUNNING",
+            progress=20,
+            stage_message="正在读取新版本文件并校验结构",
+        )
+        dataset = get_owned_dataset(db, owner_id, dataset_id)
+        raw_bytes, _ctype = storage.get_object(raw_object_key)
+        parsed = parse_file_strict(
+            filename=filename,
+            raw_bytes=raw_bytes,
+            csv_encoding=payload.get("csv_encoding"),
+            selected_sheets=_parse_json_list_param(payload.get("selected_sheets_raw")),
+            column_types=_parse_json_dict_param(payload.get("column_types_raw")),
+            settings=cfg,
+        )
+
+        update_task_progress(
+            db,
+            event_bus,
+            parsed_task_id,
+            status_value="RUNNING",
+            progress=70,
+            stage_message="正在构建新版本物理表并切换指针",
+        )
+        new_version, next_rev, schema_diff, manifest = _apply_cow_replace_dataset(
+            db,
+            dataset=dataset,
+            raw_object_key=raw_object_key,
+            parsed=parsed,
+        )
+        db.commit()
+        reclaimed_ids = reclaim_retired_versions(db, engine, dataset_id=dataset.id)
+        result_payload = {
+            "dataset_id": str(dataset.id),
+            "version_id": str(new_version.id),
+            "revision": next_rev,
+            "schema_diff": schema_diff,
+            "reclaimed_version_ids": [str(vid) for vid in reclaimed_ids],
+        }
+        update_task_progress(
+            db,
+            event_bus,
+            parsed_task_id,
+            status_value="SUCCEEDED",
+            progress=100,
+            stage_message=f"数据集已原子切换至 v{next_rev}",
+            result_json=result_payload,
+        )
+        return {"task_id": task_id, "status": "SUCCEEDED", **result_payload}
+    except AppError as exc:
+        db.rollback()
+        if manifest:
+            drop_physical_tables(engine, manifest_entries=manifest)
+        if raw_object_key:
+            try:
+                storage.delete_object(raw_object_key)
+            except StorageObjectNotFoundError:
+                pass
+        update_task_progress(
+            db,
+            event_bus,
+            parsed_task_id,
+            status_value="FAILED",
+            progress=100,
+            stage_message="新版本校验失败，已保留原版本",
+            error_code=exc.code,
+            error_message=exc.message,
+        )
+        return {"task_id": task_id, "status": "FAILED", "error_code": exc.code}
+    except Exception as exc:
+        db.rollback()
+        if manifest:
+            drop_physical_tables(engine, manifest_entries=manifest)
+        if raw_object_key:
+            try:
+                storage.delete_object(raw_object_key)
+            except StorageObjectNotFoundError:
+                pass
+        update_task_progress(
+            db,
+            event_bus,
+            parsed_task_id,
+            status_value="FAILED",
+            progress=100,
+            stage_message="后台替换执行失败，已保留原版本",
+            error_code=ErrorCode.TASK_FAILED,
+            error_message=f"后台替换失败（{type(exc).__name__}）",
+        )
         raise
 
 
@@ -945,17 +1406,20 @@ def delete_dataset(
     # Disable semantic assets synchronously to stop Few-shot retrieval & planning (P5-04 / AC-32)
     from app.modules.analysis.models import SavedAnalysis
     from app.modules.query.models import ExportJob, QueryExecution, QueryResult, QuerySession
+    from app.modules.query.retrieval.hybrid_search import delete_dataset_embeddings
     from app.modules.semantics.models import (
         MetricDefinition,
+        SemanticRule,
         SemanticTerm,
         SqlExample,
         TableRelation,
     )
 
-    for model_cls in (SqlExample, MetricDefinition, SemanticTerm, TableRelation):
+    for model_cls in (SqlExample, MetricDefinition, SemanticRule, SemanticTerm, TableRelation):
         rows = db.scalars(select(model_cls).where(model_cls.dataset_id == dataset.id)).all()
         for item in rows:
             item.status = "DISABLED"
+    delete_dataset_embeddings(db, dataset_id=dataset.id)
 
     # Scrub cached result rows, MinIO exports/results, and execution SQL/bind params
     ds_results = db.scalars(select(QueryResult).where(QueryResult.dataset_id == dataset.id)).all()

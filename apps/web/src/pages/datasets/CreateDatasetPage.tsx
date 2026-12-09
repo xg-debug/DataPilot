@@ -1,19 +1,25 @@
-import { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Alert,
   Button,
   Card,
   Checkbox,
+  Col,
+  Empty,
   Form,
   Input,
   InputNumber,
-  Radio,
+  Row,
+  Segmented,
   Select,
   Space,
+  Spin,
+  Steps,
   Table,
   Tag,
+  Tooltip,
   Typography,
   Upload,
   message,
@@ -25,6 +31,9 @@ import {
   DatabaseOutlined,
   FileExcelOutlined,
   InboxOutlined,
+  ReloadOutlined,
+  SearchOutlined,
+  TableOutlined,
   WarningOutlined,
 } from '@ant-design/icons';
 import {
@@ -32,12 +41,21 @@ import {
   createMysqlDataset,
   importDatasetFile,
   listDatasources,
+  listDatasourceTables,
   previewDatasetFile,
   testDatasource,
+  type MysqlAvailableTableDto,
+  type PreviewColumnDto,
+  type PreviewValidationIssueDto,
 } from '../../api/datasets';
 import { ApiError } from '../../api/client';
 
 const { Title, Text } = Typography;
+
+interface CreateDatasetLocationState {
+  mode?: 'FILE' | 'MYSQL';
+  datasourceId?: string;
+}
 
 interface PreviewSheetItem {
   name: string;
@@ -46,15 +64,29 @@ interface PreviewSheetItem {
   row_estimate: number;
   column_count: number;
   skipped_empty_rows: number;
-  columns: Array<Record<string, unknown>>;
+  columns: PreviewColumnDto[];
   sample_rows: Array<Record<string, unknown>>;
+}
+
+interface MysqlConnFormValues {
+  name: string;
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  password: string;
 }
 
 export function CreateDatasetPage() {
   const navigate = useNavigate();
+  const location = useLocation();
   const queryClient = useQueryClient();
+  const navState = (location.state as CreateDatasetLocationState | null) || null;
 
-  const [mode, setMode] = useState<'FILE' | 'MYSQL'>('FILE');
+  const [step, setStep] = useState<number>(navState?.mode ? 1 : 0);
+  const [mode, setMode] = useState<'FILE' | 'MYSQL'>(navState?.mode || 'FILE');
+
+  // Metadata
   const [datasetName, setDatasetName] = useState('');
   const [description, setDescription] = useState('');
   const [timezone, setTimezone] = useState('Asia/Shanghai');
@@ -67,18 +99,27 @@ export function CreateDatasetPage() {
     source_type: 'EXCEL' | 'CSV';
     detected_encoding: string | null;
     sheets: PreviewSheetItem[];
-    issues: Array<Record<string, unknown>>;
+    issues: PreviewValidationIssueDto[];
   } | null>(null);
   const [selectedSheets, setSelectedSheets] = useState<string[]>([]);
+  const [filePreviewTab, setFilePreviewTab] = useState<'columns' | 'samples'>('columns');
+  const [asyncImport, setAsyncImport] = useState(false);
 
   // MySQL state
-  const [selectedConnId, setSelectedConnId] = useState<string>('NEW');
-  const [availableMysqlTables, setAvailableMysqlTables] = useState<
-    Array<{ name: string; object_type: string; row_estimate: number; column_count: number }>
-  >([]);
+  const [connSourceMode, setConnSourceMode] = useState<'EXISTING' | 'NEW'>(
+    navState?.datasourceId ? 'EXISTING' : 'NEW'
+  );
+  const [selectedConnId, setSelectedConnId] = useState<string | undefined>(navState?.datasourceId);
+  const [availableMysqlTables, setAvailableMysqlTables] = useState<MysqlAvailableTableDto[]>([]);
   const [selectedMysqlTables, setSelectedMysqlTables] = useState<string[]>([]);
   const [mysqlTested, setMysqlTested] = useState(false);
-  const [newConnForm] = Form.useForm();
+  const [mysqlServerVersion, setMysqlServerVersion] = useState<string>('');
+  const [newConnForm] = Form.useForm<MysqlConnFormValues>();
+
+  // Step 3 table/sheet picker state
+  const [tableSearch, setTableSearch] = useState('');
+  const [previewTargetName, setPreviewTargetName] = useState<string | undefined>(undefined);
+  const autoLoadedConnRef = useRef<string | null>(null);
 
   const datasourcesQuery = useQuery({
     queryKey: ['datasources'],
@@ -88,45 +129,113 @@ export function CreateDatasetPage() {
   const datasources = datasourcesQuery.data?.items || [];
 
   useEffect(() => {
-    if (selectedConnId === 'NEW' && datasources.length > 0) {
+    if (!navState?.datasourceId && datasources.length > 0 && connSourceMode === 'NEW' && !mysqlTested) {
+      setConnSourceMode('EXISTING');
       setSelectedConnId(datasources[0].id);
     }
-  }, [datasources, selectedConnId]);
+  }, [datasources, navState?.datasourceId, connSourceMode, mysqlTested]);
 
   const previewMutation = useMutation({
-    mutationFn: async (targetFile: File) => {
+    mutationFn: async ({ file, encoding }: { file: File; encoding: string }) => {
       const formData = new FormData();
-      formData.append('file', targetFile);
-      if (csvEncoding !== 'AUTO') {
-        formData.append('csv_encoding', csvEncoding);
+      formData.append('file', file);
+      if (encoding !== 'AUTO') {
+        formData.append('csv_encoding', encoding);
       }
       return previewDatasetFile(formData);
     },
-    onSuccess: (res) => {
+    onSuccess: (res, variables) => {
       setPreviewData(res);
-      const defaults = res.sheets
-        .filter((s) => s.selected_by_default)
-        .map((s) => s.name);
+      const defaults = res.sheets.filter((s) => s.selected_by_default).map((s) => s.name);
       setSelectedSheets(defaults);
-      if (!datasetName.trim() && rawFile) {
-        setDatasetName(rawFile.name.replace(/\.(xlsx|csv)$/i, ''));
+      setPreviewTargetName(defaults[0] || res.sheets[0]?.name);
+      setAsyncImport(variables.file.size >= 5 * 1024 * 1024);
+      if (!datasetName.trim()) {
+        setDatasetName(variables.file.name.replace(/\.(xlsx|csv)$/i, ''));
       }
       if (res.issues.length > 0) {
-        message.warning(`预检发现 ${res.issues.length} 个校验问题，请检查后导入`);
-      } else {
-        message.success('文件预检完成，未发现阻塞性格式问题');
+        message.warning(`文件校验发现 ${res.issues.length} 个问题，请查看下方明细`);
       }
     },
     onError: (err) => {
-      message.error(err instanceof ApiError ? err.message : '文件预检失败');
+      setPreviewData(null);
+      setSelectedSheets([]);
+      message.error(err instanceof ApiError ? err.message : '文件解析失败');
+    },
+  });
+
+  const loadExistingTablesMutation = useMutation({
+    mutationFn: (datasourceId: string) => listDatasourceTables(datasourceId),
+    onSuccess: (res, datasourceId) => {
+      setAvailableMysqlTables(res.items);
+      setSelectedMysqlTables([]);
+      setPreviewTargetName(res.items[0]?.name);
+      const matchedConn = datasources.find((c) => c.id === datasourceId);
+      if (!datasetName.trim()) {
+        setDatasetName(matchedConn?.name || res.database || '');
+      }
+      setStep(2);
+    },
+    onError: (err) => {
+      message.error(err instanceof ApiError ? err.message : '读取数据库表结构失败');
+    },
+  });
+
+  // Auto-load tables when navigated from "MySQL 连接管理 -> 新建数据集"
+  useEffect(() => {
+    if (
+      navState?.mode === 'MYSQL' &&
+      navState?.datasourceId &&
+      autoLoadedConnRef.current !== navState.datasourceId
+    ) {
+      autoLoadedConnRef.current = navState.datasourceId;
+      setConnSourceMode('EXISTING');
+      setSelectedConnId(navState.datasourceId);
+      loadExistingTablesMutation.mutate(navState.datasourceId);
+    }
+  }, [navState?.mode, navState?.datasourceId]);
+
+  const testMysqlMutation = useMutation({
+    mutationFn: async () => {
+      const vals = await newConnForm.validateFields();
+      return testDatasource({
+        host: vals.host.trim(),
+        port: Number(vals.port),
+        database: vals.database.trim(),
+        username: vals.username.trim(),
+        password: vals.password,
+      });
+    },
+    onSuccess: (res) => {
+      setMysqlTested(true);
+      setMysqlServerVersion(res.server_version || '');
+      setAvailableMysqlTables(res.available_tables);
+      setSelectedMysqlTables([]);
+      setPreviewTargetName(res.available_tables[0]?.name);
+      const connName = newConnForm.getFieldValue('name') as string | undefined;
+      const dbName = newConnForm.getFieldValue('database') as string | undefined;
+      if (!datasetName.trim()) {
+        setDatasetName((connName || dbName || '').trim());
+      }
+      if (res.available_tables.length === 0) {
+        message.warning('连接成功，但未探测到可读的数据表或视图');
+      } else {
+        message.success(`连接测试通过，发现 ${res.available_tables.length} 个表/视图`);
+      }
+    },
+    onError: (err) => {
+      setMysqlTested(false);
+      setMysqlServerVersion('');
+      setAvailableMysqlTables([]);
+      message.error(err instanceof ApiError ? err.message : 'MySQL 连接测试失败');
     },
   });
 
   const importMutation = useMutation({
     mutationFn: async () => {
-      if (!rawFile) throw new Error('请先选择待导入的 Excel 或 CSV 文件');
+      if (!rawFile) throw new Error('请先选择待导入的文件');
       if (!datasetName.trim()) throw new Error('请填写数据集名称');
-      if (selectedSheets.length === 0) throw new Error('请至少勾选一个需要导入的 Sheet');
+      if (selectedSheets.length === 0) throw new Error('请至少选择一个工作表');
 
       const formData = new FormData();
       formData.append('file', rawFile);
@@ -137,13 +246,21 @@ export function CreateDatasetPage() {
         formData.append('csv_encoding', csvEncoding);
       }
       formData.append('selected_sheets', JSON.stringify(selectedSheets));
+      if (asyncImport) {
+        formData.append('async_mode', 'true');
+      }
       return importDatasetFile(formData);
     },
     onSuccess: (created) => {
-      message.success('数据集严格校验并导入成功！');
       void queryClient.invalidateQueries({ queryKey: ['datasets'] });
       void queryClient.invalidateQueries({ queryKey: ['workspace-summary'] });
       void queryClient.invalidateQueries({ queryKey: ['tasks'] });
+      if (!('id' in created)) {
+        message.success('已提交后台导入任务，可在右上角任务中心查看进度');
+        navigate('/datasets');
+        return;
+      }
+      message.success('数据集创建成功');
       navigate(`/datasets/${created.id}`);
     },
     onError: (err) => {
@@ -151,48 +268,31 @@ export function CreateDatasetPage() {
     },
   });
 
-  const testMysqlMutation = useMutation({
-    mutationFn: async () => {
-      const vals = await newConnForm.validateFields();
-      return testDatasource({
-        host: vals.host,
-        port: Number(vals.port),
-        database: vals.database,
-        username: vals.username,
-        password: vals.password,
-      });
-    },
-    onSuccess: (res) => {
-      setMysqlTested(true);
-      setAvailableMysqlTables(res.available_tables);
-      message.success(`只读连通测试成功 (${res.server_version})，发现 ${res.available_tables.length} 张可选表`);
-    },
-    onError: (err) => {
-      setMysqlTested(false);
-      message.error(err instanceof ApiError ? err.message : 'MySQL 连接测试失败');
-    },
-  });
-
   const createMysqlMutation = useMutation({
     mutationFn: async () => {
       if (!datasetName.trim()) throw new Error('请填写数据集名称');
+      if (selectedMysqlTables.length === 0) {
+        throw new Error('请至少选择一张数据表或视图');
+      }
+
       let dsConnId = selectedConnId;
-      if (dsConnId === 'NEW') {
+      if (connSourceMode === 'NEW') {
         const vals = await newConnForm.validateFields();
         const createdConn = await createDatasource({
-          name: vals.name || `${vals.host}_${vals.database}`,
-          host: vals.host,
+          name: (vals.name || `${vals.host}_${vals.database}`).trim(),
+          host: vals.host.trim(),
           port: Number(vals.port),
-          database: vals.database,
-          username: vals.username,
+          database: vals.database.trim(),
+          username: vals.username.trim(),
           password: vals.password,
         });
         dsConnId = createdConn.id;
         void queryClient.invalidateQueries({ queryKey: ['datasources'] });
       }
-      if (selectedMysqlTables.length === 0) {
-        throw new Error('请至少选择一张显式授权表或视图');
+      if (!dsConnId) {
+        throw new Error('请选择或新建一个 MySQL 连接');
       }
+
       return createMysqlDataset({
         name: datasetName.trim(),
         description: description.trim(),
@@ -202,8 +302,9 @@ export function CreateDatasetPage() {
       });
     },
     onSuccess: (created) => {
-      message.success('MySQL 只读数据集已创建并完成授权范围锁定！');
+      message.success('MySQL 数据集创建成功');
       void queryClient.invalidateQueries({ queryKey: ['datasets'] });
+      void queryClient.invalidateQueries({ queryKey: ['datasources'] });
       void queryClient.invalidateQueries({ queryKey: ['workspace-summary'] });
       navigate(`/datasets/${created.id}`);
     },
@@ -212,73 +313,227 @@ export function CreateDatasetPage() {
     },
   });
 
+  const totalEstimatedFileRows = useMemo(
+    () => (previewData?.sheets || []).reduce((acc, s) => acc + s.row_estimate, 0),
+    [previewData]
+  );
+
+  const totalSkippedEmptyRows = useMemo(
+    () => (previewData?.sheets || []).reduce((acc, s) => acc + s.skipped_empty_rows, 0),
+    [previewData]
+  );
+
+  const isCsvFile = useMemo(() => {
+    if (previewData?.source_type === 'CSV') return true;
+    return Boolean(rawFile && rawFile.name.toLowerCase().endsWith('.csv'));
+  }, [previewData, rawFile]);
+
+  const filteredMysqlTables = useMemo(() => {
+    const kw = tableSearch.trim().toLowerCase();
+    if (!kw) return availableMysqlTables;
+    return availableMysqlTables.filter(
+      (t) =>
+        t.name.toLowerCase().includes(kw) ||
+        (t.comment || '').toLowerCase().includes(kw)
+    );
+  }, [availableMysqlTables, tableSearch]);
+
+  const filteredFileSheets = useMemo(() => {
+    const sheets = previewData?.sheets || [];
+    const kw = tableSearch.trim().toLowerCase();
+    if (!kw) return sheets;
+    return sheets.filter((s) => s.name.toLowerCase().includes(kw));
+  }, [previewData, tableSearch]);
+
+  const activeMysqlTable = useMemo(() => {
+    if (!availableMysqlTables.length) return undefined;
+    return (
+      availableMysqlTables.find((t) => t.name === previewTargetName) ||
+      availableMysqlTables[0]
+    );
+  }, [availableMysqlTables, previewTargetName]);
+
+  const activeFileSheet = useMemo(() => {
+    const sheets = previewData?.sheets || [];
+    if (!sheets.length) return undefined;
+    return sheets.find((s) => s.name === previewTargetName) || sheets[0];
+  }, [previewData, previewTargetName]);
+
+  const handleToggleItem = (name: string, checked: boolean) => {
+    if (mode === 'MYSQL') {
+      setSelectedMysqlTables((prev) =>
+        checked ? (prev.includes(name) ? prev : [...prev, name]) : prev.filter((item) => item !== name)
+      );
+    } else {
+      setSelectedSheets((prev) =>
+        checked ? (prev.includes(name) ? prev : [...prev, name]) : prev.filter((item) => item !== name)
+      );
+    }
+  };
+
+  const handleSelectAllItems = () => {
+    if (mode === 'MYSQL') {
+      const visibleNames = filteredMysqlTables.map((t) => t.name);
+      setSelectedMysqlTables((prev) => Array.from(new Set([...prev, ...visibleNames])));
+    } else {
+      const visibleNames = filteredFileSheets.map((s) => s.name);
+      setSelectedSheets((prev) => Array.from(new Set([...prev, ...visibleNames])));
+    }
+  };
+
+  const handleClearAllItems = () => {
+    if (mode === 'MYSQL') {
+      const visibleSet = new Set(filteredMysqlTables.map((t) => t.name));
+      setSelectedMysqlTables((prev) => prev.filter((n) => !visibleSet.has(n)));
+    } else {
+      const visibleSet = new Set(filteredFileSheets.map((s) => s.name));
+      setSelectedSheets((prev) => prev.filter((n) => !visibleSet.has(n)));
+    }
+  };
+
+  const handleStep2Next = () => {
+    setTableSearch('');
+    if (mode === 'FILE') {
+      if (!previewData || previewData.issues.length > 0) return;
+      setPreviewTargetName(selectedSheets[0] || previewData.sheets[0]?.name);
+      setStep(2);
+      return;
+    }
+
+    if (connSourceMode === 'EXISTING') {
+      if (!selectedConnId) {
+        message.warning('请选择一个 MySQL 连接');
+        return;
+      }
+      loadExistingTablesMutation.mutate(selectedConnId);
+    } else {
+      if (!mysqlTested || availableMysqlTables.length === 0) {
+        message.warning('请先完成连接测试并确保库中存在可读表');
+        return;
+      }
+      setPreviewTargetName(availableMysqlTables[0]?.name);
+      setStep(2);
+    }
+  };
+
+  const selectedCount = mode === 'MYSQL' ? selectedMysqlTables.length : selectedSheets.length;
+  const totalCount =
+    mode === 'MYSQL' ? availableMysqlTables.length : (previewData?.sheets.length ?? 0);
+  const canSubmit = Boolean(datasetName.trim()) && selectedCount > 0;
+  const isSubmitting = importMutation.isPending || createMysqlMutation.isPending;
+
   return (
-    <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-      <Button icon={<ArrowLeftOutlined />} onClick={() => navigate('/datasets')}>
-        返回数据集列表
-      </Button>
-
-      <Card>
-        <Title level={4} style={{ marginTop: 0 }}>
-          接入新数据集
-        </Title>
-
-        <Space direction="vertical" size="large" style={{ width: '100%' }}>
-          <Radio.Group
-            optionType="button"
-            buttonStyle="solid"
-            value={mode}
-            onChange={(e) => setMode(e.target.value)}
-          >
-            <Radio.Button value="FILE">
-              <Space>
-                <FileExcelOutlined />
-                <span>Excel (.xlsx) / CSV 严格上传</span>
-              </Space>
-            </Radio.Button>
-            <Radio.Button value="MYSQL">
-              <Space>
-                <DatabaseOutlined />
-                <span>MySQL 外部只读数据源</span>
-              </Space>
-            </Radio.Button>
-          </Radio.Group>
-
-          <Space wrap style={{ width: '100%' }}>
-            <Input
-              style={{ width: 320 }}
-              addonBefore="数据集名称"
-              placeholder="例如：2026 销售订单明细"
-              value={datasetName}
-              onChange={(e) => setDatasetName(e.target.value)}
-            />
-            <Input
-              style={{ width: 280 }}
-              addonBefore="描述"
-              placeholder="可选说明"
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-            />
-            <Select
-              style={{ width: 180 }}
-              value={timezone}
-              onChange={setTimezone}
-              options={[
-                { label: 'Asia/Shanghai', value: 'Asia/Shanghai' },
-                { label: 'UTC', value: 'UTC' },
-              ]}
-            />
+    <div style={{ maxWidth: 1120, margin: '0 auto' }}>
+      <Space direction="vertical" size={16} style={{ width: '100%' }}>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 12,
+          }}
+        >
+          <Space size={12}>
+            <Button icon={<ArrowLeftOutlined />} onClick={() => navigate('/datasets')}>
+              返回数据集列表
+            </Button>
+            <Title level={4} style={{ margin: 0, letterSpacing: '-0.02em' }}>
+              接入数据集
+            </Title>
           </Space>
+        </div>
 
-          {mode === 'FILE' ? (
-            <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-              <Alert
-                type="info"
-                showIcon
-                message="严格数据导入规范"
-                description="仅支持 .xlsx 与 .csv；CSV 自动识别 UTF-8 / UTF-8-BOM / GB18030；隐藏 Sheet 默认不勾选；出现重复列名或类型错误将定位报错并阻断正式导入，全空行自动跳过并统计。"
-              />
+        <Card styles={{ body: { padding: '20px 24px' } }}>
+          <Steps
+            current={step}
+            size="small"
+            style={{ marginBottom: 28, maxWidth: 720 }}
+            items={[
+              { title: '选择来源' },
+              { title: mode === 'FILE' ? '上传文件' : '配置连接' },
+              { title: '选择数据表与确认' },
+            ]}
+          />
 
+          {/* Step 1: Source Type */}
+          {step === 0 && (
+            <Space direction="vertical" size={24} style={{ width: '100%' }}>
+              <Row gutter={[16, 16]}>
+                <Col xs={24} md={12}>
+                  <div
+                    className={`dp-source-card ${mode === 'FILE' ? 'is-selected' : ''}`}
+                    onClick={() => setMode('FILE')}
+                  >
+                    <Space align="start" size={14}>
+                      <span
+                        className="dp-icon-badge"
+                        style={{
+                          width: 40,
+                          height: 40,
+                          borderRadius: 10,
+                          fontSize: 18,
+                          background: 'var(--dp-sky-bg)',
+                          color: 'var(--dp-sky-fg)',
+                        }}
+                      >
+                        <FileExcelOutlined />
+                      </span>
+                      <div>
+                        <Text strong style={{ fontSize: 15, display: 'block', marginBottom: 6 }}>
+                          Excel / CSV 文件
+                        </Text>
+                        <Text type="secondary" style={{ fontSize: 13, lineHeight: 1.6 }}>
+                          上传本地 .xlsx 或 .csv 表格，支持多工作表解析、字段类型推断与样例预览。
+                        </Text>
+                      </div>
+                    </Space>
+                  </div>
+                </Col>
+
+                <Col xs={24} md={12}>
+                  <div
+                    className={`dp-source-card ${mode === 'MYSQL' ? 'is-selected' : ''}`}
+                    onClick={() => setMode('MYSQL')}
+                  >
+                    <Space align="start" size={14}>
+                      <span
+                        className="dp-icon-badge"
+                        style={{
+                          width: 40,
+                          height: 40,
+                          borderRadius: 10,
+                          fontSize: 18,
+                          background: 'var(--dp-slate-bg)',
+                          color: 'var(--dp-slate-fg)',
+                        }}
+                      >
+                        <DatabaseOutlined />
+                      </span>
+                      <div>
+                        <Text strong style={{ fontSize: 15, display: 'block', marginBottom: 6 }}>
+                          MySQL 数据库
+                        </Text>
+                        <Text type="secondary" style={{ fontSize: 13, lineHeight: 1.6 }}>
+                          只读连接外部 MySQL 数据库，支持复用已有连接并按表精细授权。
+                        </Text>
+                      </div>
+                    </Space>
+                  </div>
+                </Col>
+              </Row>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                <Button type="primary" onClick={() => setStep(1)}>
+                  下一步
+                </Button>
+              </div>
+            </Space>
+          )}
+
+          {/* Step 2: Configure Data Source */}
+          {step === 1 && mode === 'FILE' && (
+            <Space direction="vertical" size={16} style={{ width: '100%' }}>
               <Upload.Dragger
                 multiple={false}
                 maxCount={1}
@@ -287,7 +542,7 @@ export function CreateDatasetPage() {
                 beforeUpload={(file) => {
                   setRawFile(file);
                   setFileList([{ uid: file.uid, name: file.name, status: 'done' }]);
-                  previewMutation.mutate(file);
+                  previewMutation.mutate({ file, encoding: csvEncoding });
                   return false;
                 }}
                 onRemove={() => {
@@ -295,223 +550,734 @@ export function CreateDatasetPage() {
                   setFileList([]);
                   setPreviewData(null);
                   setSelectedSheets([]);
+                  setPreviewTargetName(undefined);
                 }}
               >
                 <p className="ant-upload-drag-icon">
                   <InboxOutlined />
                 </p>
-                <p className="ant-upload-text">点击或拖拽 `.xlsx` / `.csv` 文件到此处进行预检</p>
-                <p className="ant-upload-hint">单文件上传上限以服务端安全配置为准，超限会直接拒绝而不截断。</p>
+                <p className="ant-upload-text">点击或拖拽 .xlsx / .csv 文件到此处上传并预检</p>
+                <p className="ant-upload-hint">
+                  自动识别工作表结构、列数据类型与 CSV 编码，隐藏工作表默认不选中
+                </p>
               </Upload.Dragger>
 
-              <Space wrap>
-                <Text>CSV 编码选项：</Text>
-                <Select
-                  style={{ width: 180 }}
-                  value={csvEncoding}
-                  onChange={(v) => setCsvEncoding(v)}
-                  options={[
-                    { label: '自动识别', value: 'AUTO' },
-                    { label: 'UTF-8', value: 'UTF-8' },
-                    { label: 'UTF-8-BOM', value: 'UTF-8-BOM' },
-                    { label: 'GB18030', value: 'GB18030' },
-                  ]}
-                />
-                {rawFile && (
-                  <Button
-                    loading={previewMutation.isPending}
-                    onClick={() => previewMutation.mutate(rawFile)}
-                  >
-                    重新预检文件
-                  </Button>
-                )}
-              </Space>
-
-              {previewData && (
-                <>
-                  {previewData.detected_encoding && (
-                    <Alert
-                      type="success"
-                      showIcon
-                      message={`文件类型：${previewData.source_type} · 识别编码：${previewData.detected_encoding}`}
-                    />
+              {(isCsvFile || rawFile) && (
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: 12,
+                  }}
+                >
+                  {isCsvFile ? (
+                    <Space size={8}>
+                      <Text type="secondary" style={{ fontSize: 13 }}>
+                        CSV 编码：
+                      </Text>
+                      <Select
+                        size="small"
+                        style={{ width: 150 }}
+                        value={csvEncoding}
+                        onChange={(val) => {
+                          setCsvEncoding(val);
+                          if (rawFile) {
+                            previewMutation.mutate({ file: rawFile, encoding: val });
+                          }
+                        }}
+                        options={[
+                          { label: '自动识别', value: 'AUTO' },
+                          { label: 'UTF-8', value: 'UTF-8' },
+                          { label: 'UTF-8-BOM', value: 'UTF-8-BOM' },
+                          { label: 'GB18030', value: 'GB18030' },
+                        ]}
+                      />
+                    </Space>
+                  ) : (
+                    <span />
                   )}
+
+                  {rawFile && (
+                    <Button
+                      size="small"
+                      icon={<ReloadOutlined />}
+                      loading={previewMutation.isPending}
+                      onClick={() => previewMutation.mutate({ file: rawFile, encoding: csvEncoding })}
+                    >
+                      重新校验
+                    </Button>
+                  )}
+                </div>
+              )}
+
+              {previewMutation.isPending && (
+                <div style={{ textAlign: 'center', padding: 24 }}>
+                  <Spin tip="正在解析文件结构..." />
+                </div>
+              )}
+
+              {previewData && !previewMutation.isPending && (
+                <>
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      gap: 16,
+                      padding: '10px 14px',
+                      background: '#F8FAFC',
+                      border: '1px solid var(--dp-border)',
+                      borderRadius: 8,
+                      fontSize: 13,
+                    }}
+                  >
+                    <span>
+                      格式：<Text strong>{previewData.source_type === 'CSV' ? 'CSV' : 'Excel'}</Text>
+                    </span>
+                    {previewData.detected_encoding && (
+                      <span>
+                        识别编码：<Text strong>{previewData.detected_encoding}</Text>
+                      </span>
+                    )}
+                    <span>
+                      工作表：<Text strong>{previewData.sheets.length} 个</Text>
+                    </span>
+                    <span>
+                      预估总行数：<Text strong>{totalEstimatedFileRows.toLocaleString()}</Text>
+                    </span>
+                    {totalSkippedEmptyRows > 0 && (
+                      <span>
+                        已跳过空行：<Text strong>{totalSkippedEmptyRows}</Text>
+                      </span>
+                    )}
+                  </div>
 
                   {previewData.issues.length > 0 && (
                     <Alert
                       type="error"
                       showIcon
                       icon={<WarningOutlined />}
-                      message={`严格校验发现 ${previewData.issues.length} 个问题（需先修复后才能正式导入）`}
-                      description={previewData.issues
-                        .slice(0, 5)
-                        .map((iss) => JSON.stringify(iss))
-                        .join('；')}
+                      message={`发现 ${previewData.issues.length} 个数据校验问题，修复后方可继续`}
+                      description={
+                        <Table<PreviewValidationIssueDto>
+                          size="small"
+                          rowKey={(r, i) => `${r.sheet}-${r.row_number}-${r.column}-${i}`}
+                          pagination={false}
+                          dataSource={previewData.issues.slice(0, 10)}
+                          style={{ marginTop: 8 }}
+                          columns={[
+                            { title: '工作表', dataIndex: 'sheet', width: 120 },
+                            {
+                              title: '行号',
+                              dataIndex: 'row_number',
+                              width: 70,
+                              render: (v: number | null) => (v !== null ? v : '表头'),
+                            },
+                            {
+                              title: '列名',
+                              dataIndex: 'column',
+                              width: 140,
+                              render: (v: string | null) => v || '—',
+                            },
+                            { title: '问题说明', dataIndex: 'message' },
+                          ]}
+                        />
+                      }
                     />
                   )}
-
-                  <Table<PreviewSheetItem>
-                    rowKey="name"
-                    size="small"
-                    pagination={false}
-                    dataSource={previewData.sheets}
-                    columns={[
-                      {
-                        title: '导入选择',
-                        width: 90,
-                        render: (_, rec) => (
-                          <Checkbox
-                            checked={selectedSheets.includes(rec.name)}
-                            onChange={(e) =>
-                              setSelectedSheets((prev) =>
-                                e.target.checked
-                                  ? [...prev, rec.name]
-                                  : prev.filter((n) => n !== rec.name)
-                              )
-                            }
-                          />
-                        ),
-                      },
-                      {
-                        title: 'Sheet / 表名',
-                        dataIndex: 'name',
-                        render: (name: string, rec) => (
-                          <Space>
-                            <Text strong>{name}</Text>
-                            {rec.hidden && <Tag color="default">隐藏 Sheet（默认不选）</Tag>}
-                          </Space>
-                        ),
-                      },
-                      { title: '预估行数', dataIndex: 'row_estimate', width: 100 },
-                      { title: '列数', dataIndex: 'column_count', width: 80 },
-                      { title: '跳过全空行', dataIndex: 'skipped_empty_rows', width: 110 },
-                    ]}
-                  />
                 </>
               )}
 
-              <div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 8 }}>
+                <Button onClick={() => setStep(0)}>上一步</Button>
                 <Button
                   type="primary"
-                  size="large"
-                  disabled={!rawFile}
-                  loading={importMutation.isPending}
-                  onClick={() => importMutation.mutate()}
+                  disabled={!previewData || previewData.issues.length > 0 || previewMutation.isPending}
+                  onClick={handleStep2Next}
                 >
-                  执行严格校验并正式导入
-                </Button>
-              </div>
-            </Space>
-          ) : (
-            <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-              <Alert
-                type="info"
-                showIcon
-                message="MySQL 只读接入安全规范"
-                description="系统禁止连接内网/回环危险地址，连接密码将加密保存，仅您显式勾选的表和视图可供 AI 问数查询。"
-              />
-
-              <Space wrap>
-                <Text strong>选择数据源连接：</Text>
-                <Select
-                  style={{ width: 340 }}
-                  value={selectedConnId}
-                  onChange={(v) => {
-                    setSelectedConnId(v);
-                    setMysqlTested(v !== 'NEW');
-                  }}
-                  options={[
-                    ...datasources.map((c) => ({
-                      label: `${c.name} (${c.host}:${c.port}/${c.database})`,
-                      value: c.id,
-                    })),
-                    { label: '+ 新建只读 MySQL 连接', value: 'NEW' },
-                  ]}
-                />
-              </Space>
-
-              {selectedConnId === 'NEW' && (
-                <Card size="small" title="新建只读 MySQL 连接（需通过连通测试）">
-                  <Form
-                    form={newConnForm}
-                    layout="inline"
-                    initialValues={{
-                      name: '业务只读库',
-                      host: 'db.example.com',
-                      port: 3306,
-                      database: 'analytics',
-                      username: 'bi_readonly',
-                    }}
-                    style={{ rowGap: 12 }}
-                  >
-                    <Form.Item name="name" label="连接名称" rules={[{ required: true }]}>
-                      <Input placeholder="业务只读库" />
-                    </Form.Item>
-                    <Form.Item name="host" label="主机" rules={[{ required: true }]}>
-                      <Input placeholder="db.example.com" />
-                    </Form.Item>
-                    <Form.Item name="port" label="端口" rules={[{ required: true }]}>
-                      <InputNumber min={1} max={65535} />
-                    </Form.Item>
-                    <Form.Item name="database" label="数据库" rules={[{ required: true }]}>
-                      <Input />
-                    </Form.Item>
-                    <Form.Item name="username" label="只读账号" rules={[{ required: true }]}>
-                      <Input />
-                    </Form.Item>
-                    <Form.Item name="password" label="密码" rules={[{ required: true }]}>
-                      <Input.Password />
-                    </Form.Item>
-                    <Form.Item>
-                      <Button
-                        loading={testMysqlMutation.isPending}
-                        onClick={() => testMysqlMutation.mutate()}
-                      >
-                        测试只读连接
-                      </Button>
-                    </Form.Item>
-                  </Form>
-                  {mysqlTested && (
-                    <div style={{ marginTop: 10 }}>
-                      <Tag color="success" icon={<CheckCircleOutlined />}>
-                        连接测试通过
-                      </Tag>
-                    </div>
-                  )}
-                </Card>
-              )}
-
-              <div>
-                <Text strong style={{ display: 'block', marginBottom: 8 }}>
-                  显式授权可选表 / 视图（支持输入或选择已探测的表）：
-                </Text>
-                <Select
-                  mode="tags"
-                  style={{ width: '100%', maxWidth: 640 }}
-                  placeholder="选择或输入要授权的表名（例如 orders, users）"
-                  value={selectedMysqlTables}
-                  onChange={setSelectedMysqlTables}
-                  options={availableMysqlTables.map((t) => ({
-                    label: `${t.name} (${t.object_type}, ~${t.row_estimate} 行)`,
-                    value: t.name,
-                  }))}
-                />
-              </div>
-
-              <div>
-                <Button
-                  type="primary"
-                  size="large"
-                  loading={createMysqlMutation.isPending}
-                  onClick={() => createMysqlMutation.mutate()}
-                >
-                  创建 MySQL 只读数据集
+                  下一步（选择工作表）
                 </Button>
               </div>
             </Space>
           )}
-        </Space>
-      </Card>
-    </Space>
+
+          {step === 1 && mode === 'MYSQL' && (
+            <Space direction="vertical" size={16} style={{ width: '100%' }}>
+              {datasources.length > 0 && (
+                <Segmented
+                  value={connSourceMode}
+                  onChange={(val) => {
+                    setConnSourceMode(val as 'EXISTING' | 'NEW');
+                    setAvailableMysqlTables([]);
+                  }}
+                  options={[
+                    { label: `选择已有连接 (${datasources.length})`, value: 'EXISTING' },
+                    { label: '新建连接', value: 'NEW' },
+                  ]}
+                />
+              )}
+
+              {connSourceMode === 'EXISTING' && datasources.length > 0 ? (
+                <Space direction="vertical" size={10} style={{ width: '100%' }}>
+                  {datasources.map((conn) => {
+                    const selected = conn.id === selectedConnId;
+                    return (
+                      <div
+                        key={conn.id}
+                        className={`dp-conn-card ${selected ? 'is-selected' : ''}`}
+                        onClick={() => setSelectedConnId(conn.id)}
+                      >
+                        <Space size={12}>
+                          <span
+                            className="dp-icon-badge"
+                            style={{
+                              width: 34,
+                              height: 34,
+                              borderRadius: 8,
+                              background: selected ? '#DBEAFE' : 'var(--dp-slate-bg)',
+                              color: selected ? 'var(--dp-primary)' : 'var(--dp-slate-fg)',
+                            }}
+                          >
+                            <DatabaseOutlined />
+                          </span>
+                          <div>
+                            <Text strong style={{ display: 'block', fontSize: 14 }}>
+                              {conn.name}
+                            </Text>
+                            <Text type="secondary" style={{ fontSize: 12.5 }}>
+                              {conn.host}:{conn.port}/{conn.database} · 账号 {conn.username}
+                            </Text>
+                          </div>
+                        </Space>
+                        <Space size={8}>
+                          <Tag color={conn.status === 'CONNECTED' ? 'success' : 'error'}>
+                            {conn.status === 'CONNECTED' ? '连通' : '异常'}
+                          </Tag>
+                          {selected && <CheckCircleOutlined style={{ color: 'var(--dp-primary)' }} />}
+                        </Space>
+                      </div>
+                    );
+                  })}
+                </Space>
+              ) : (
+                <div>
+                  <Form<MysqlConnFormValues>
+                    form={newConnForm}
+                    layout="vertical"
+                    initialValues={{ port: 3306 }}
+                    onValuesChange={(changed) => {
+                      const connKeys = ['host', 'port', 'database', 'username', 'password'];
+                      if (Object.keys(changed).some((k) => connKeys.includes(k))) {
+                        setMysqlTested(false);
+                        setMysqlServerVersion('');
+                        setAvailableMysqlTables([]);
+                      }
+                    }}
+                  >
+                    <Row gutter={16}>
+                      <Col xs={24} md={12}>
+                        <Form.Item
+                          name="name"
+                          label="连接名称"
+                          rules={[{ required: true, message: '请输入连接名称' }]}
+                        >
+                          <Input placeholder="例如：业务订单只读库" />
+                        </Form.Item>
+                      </Col>
+                      <Col xs={24} md={12}>
+                        <Form.Item
+                          name="database"
+                          label="数据库名"
+                          rules={[{ required: true, message: '请输入数据库名' }]}
+                        >
+                          <Input placeholder="例如：sales_analytics" />
+                        </Form.Item>
+                      </Col>
+                      <Col xs={24} md={16}>
+                        <Form.Item
+                          name="host"
+                          label="主机地址"
+                          rules={[{ required: true, message: '请输入主机地址' }]}
+                        >
+                          <Input placeholder="例如：rm-xxx.mysql.rds.aliyuncs.com" />
+                        </Form.Item>
+                      </Col>
+                      <Col xs={24} md={8}>
+                        <Form.Item
+                          name="port"
+                          label="端口"
+                          rules={[{ required: true, message: '请输入端口' }]}
+                        >
+                          <InputNumber style={{ width: '100%' }} min={1} max={65535} />
+                        </Form.Item>
+                      </Col>
+                      <Col xs={24} md={12}>
+                        <Form.Item
+                          name="username"
+                          label="只读账号"
+                          rules={[{ required: true, message: '请输入只读账号' }]}
+                        >
+                          <Input placeholder="输入只读数据库账号" autoComplete="off" />
+                        </Form.Item>
+                      </Col>
+                      <Col xs={24} md={12}>
+                        <Form.Item
+                          name="password"
+                          label="密码"
+                          rules={[{ required: true, message: '请输入密码' }]}
+                        >
+                          <Input.Password placeholder="输入密码" autoComplete="new-password" />
+                        </Form.Item>
+                      </Col>
+                    </Row>
+                  </Form>
+
+                  <Text type="secondary" style={{ fontSize: 12.5, display: 'block', marginBottom: 12 }}>
+                    连接凭证将加密保存，且仅执行只读查询。
+                  </Text>
+
+                  {mysqlTested && availableMysqlTables.length > 0 && (
+                    <Space size={8} style={{ color: '#047857', fontSize: 13 }}>
+                      <CheckCircleOutlined />
+                      <span>
+                        连接测试通过
+                        {mysqlServerVersion ? ` (${mysqlServerVersion})` : ''}
+                        ，已探测到 {availableMysqlTables.length} 个表/视图
+                      </span>
+                    </Space>
+                  )}
+
+                  {mysqlTested && availableMysqlTables.length === 0 && (
+                    <Alert
+                      type="warning"
+                      showIcon
+                      message="连接成功，但当前数据库下未发现可读的数据表或视图，请检查只读账号权限。"
+                    />
+                  )}
+                </div>
+              )}
+
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: 8,
+                  marginTop: 8,
+                }}
+              >
+                <Button onClick={() => setStep(0)}>上一步</Button>
+                <Space>
+                  {connSourceMode === 'NEW' && (
+                    <Button
+                      loading={testMysqlMutation.isPending}
+                      onClick={() => testMysqlMutation.mutate()}
+                    >
+                      测试连接
+                    </Button>
+                  )}
+                  <Button
+                    type="primary"
+                    loading={loadExistingTablesMutation.isPending}
+                    disabled={
+                      connSourceMode === 'EXISTING'
+                        ? !selectedConnId
+                        : !mysqlTested || availableMysqlTables.length === 0
+                    }
+                    onClick={handleStep2Next}
+                  >
+                    下一步（选择数据表）
+                  </Button>
+                </Space>
+              </div>
+            </Space>
+          )}
+
+          {/* Step 3: Pick Tables/Sheets & Confirm */}
+          {step === 2 && (
+            <Space direction="vertical" size={16} style={{ width: '100%' }}>
+              <Row gutter={[12, 12]}>
+                <Col xs={24} md={10}>
+                  <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>
+                    数据集名称 <span style={{ color: '#DC2626' }}>*</span>
+                  </Text>
+                  <Input
+                    placeholder="输入数据集名称"
+                    value={datasetName}
+                    onChange={(e) => setDatasetName(e.target.value)}
+                  />
+                </Col>
+                <Col xs={24} md={9}>
+                  <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>
+                    描述（可选）
+                  </Text>
+                  <Input
+                    placeholder="简要说明数据用途或业务口径"
+                    value={description}
+                    onChange={(e) => setDescription(e.target.value)}
+                  />
+                </Col>
+                <Col xs={24} md={5}>
+                  <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>
+                    时区
+                  </Text>
+                  <Select
+                    style={{ width: '100%' }}
+                    value={timezone}
+                    onChange={setTimezone}
+                    options={[
+                      { label: 'Asia/Shanghai', value: 'Asia/Shanghai' },
+                      { label: 'UTC', value: 'UTC' },
+                    ]}
+                  />
+                </Col>
+              </Row>
+
+              <div className="dp-table-picker-grid">
+                {/* Left pane: Table/Sheet Checklist */}
+                <div className="dp-table-picker-pane">
+                  <div
+                    style={{
+                      padding: '10px 12px',
+                      borderBottom: '1px solid var(--dp-border)',
+                      background: '#F9FAFB',
+                    }}
+                  >
+                    <Space direction="vertical" size={8} style={{ width: '100%' }}>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <Input
+                          size="small"
+                          allowClear
+                          prefix={<SearchOutlined style={{ color: 'var(--dp-text-muted)' }} />}
+                          placeholder={mode === 'MYSQL' ? '搜索表名或注释...' : '搜索工作表名称...'}
+                          value={tableSearch}
+                          onChange={(e) => setTableSearch(e.target.value)}
+                        />
+                        {mode === 'MYSQL' && connSourceMode === 'EXISTING' && selectedConnId && (
+                          <Tooltip title="刷新表列表">
+                            <Button
+                              size="small"
+                              icon={<ReloadOutlined />}
+                              loading={loadExistingTablesMutation.isPending}
+                              onClick={() => loadExistingTablesMutation.mutate(selectedConnId)}
+                            />
+                          </Tooltip>
+                        )}
+                      </div>
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          fontSize: 12,
+                        }}
+                      >
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          已选 {selectedCount} / {totalCount}
+                        </Text>
+                        <Space size={8}>
+                          <Button type="link" size="small" style={{ padding: 0 }} onClick={handleSelectAllItems}>
+                            全选
+                          </Button>
+                          <Button type="link" size="small" style={{ padding: 0 }} onClick={handleClearAllItems}>
+                            清空
+                          </Button>
+                        </Space>
+                      </div>
+                    </Space>
+                  </div>
+
+                  <div style={{ flex: 1, overflowY: 'auto', maxHeight: 420 }}>
+                    {mode === 'MYSQL' ? (
+                      filteredMysqlTables.length === 0 ? (
+                        <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="无匹配数据表" />
+                      ) : (
+                        filteredMysqlTables.map((tbl) => {
+                          const checked = selectedMysqlTables.includes(tbl.name);
+                          const active = activeMysqlTable?.name === tbl.name;
+                          return (
+                            <div
+                              key={tbl.name}
+                              className={`dp-table-picker-row ${active ? 'is-active' : ''}`}
+                              onClick={() => setPreviewTargetName(tbl.name)}
+                            >
+                              <Checkbox
+                                checked={checked}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={(e) => handleToggleItem(tbl.name, e.target.checked)}
+                              />
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                  <Text strong ellipsis style={{ fontSize: 13 }}>
+                                    {tbl.name}
+                                  </Text>
+                                  {tbl.object_type === 'VIEW' && <Tag>视图</Tag>}
+                                </div>
+                                <Text type="secondary" style={{ fontSize: 11.5, display: 'block' }}>
+                                  ~{tbl.row_estimate.toLocaleString()} 行 · {tbl.column_count} 列
+                                </Text>
+                                {tbl.comment && (
+                                  <Text type="secondary" ellipsis style={{ fontSize: 11.5, display: 'block' }}>
+                                    {tbl.comment}
+                                  </Text>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })
+                      )
+                    ) : filteredFileSheets.length === 0 ? (
+                      <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="无匹配工作表" />
+                    ) : (
+                      filteredFileSheets.map((sheet) => {
+                        const checked = selectedSheets.includes(sheet.name);
+                        const active = activeFileSheet?.name === sheet.name;
+                        return (
+                          <div
+                            key={sheet.name}
+                            className={`dp-table-picker-row ${active ? 'is-active' : ''}`}
+                            onClick={() => setPreviewTargetName(sheet.name)}
+                          >
+                            <Checkbox
+                              checked={checked}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) => handleToggleItem(sheet.name, e.target.checked)}
+                            />
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                <Text strong ellipsis style={{ fontSize: 13 }}>
+                                  {sheet.name}
+                                </Text>
+                                {sheet.hidden && <Tag>隐藏</Tag>}
+                              </div>
+                              <Text type="secondary" style={{ fontSize: 11.5, display: 'block' }}>
+                                {sheet.row_estimate.toLocaleString()} 行 · {sheet.column_count} 列
+                              </Text>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+
+                {/* Right pane: Live Field / Sample Preview */}
+                <div className="dp-table-picker-pane">
+                  {mode === 'MYSQL' ? (
+                    activeMysqlTable ? (
+                      <>
+                        <div
+                          style={{
+                            padding: '12px 16px',
+                            borderBottom: '1px solid var(--dp-border)',
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            flexWrap: 'wrap',
+                            gap: 8,
+                          }}
+                        >
+                          <Space size={8}>
+                            <TableOutlined style={{ color: 'var(--dp-primary)' }} />
+                            <Text strong style={{ fontSize: 14 }}>
+                              {activeMysqlTable.name}
+                            </Text>
+                            <Tag>{activeMysqlTable.object_type === 'VIEW' ? '视图' : '数据表'}</Tag>
+                            {activeMysqlTable.comment && (
+                              <Text type="secondary" style={{ fontSize: 12.5 }}>
+                                {activeMysqlTable.comment}
+                              </Text>
+                            )}
+                          </Space>
+                          <Text type="secondary" style={{ fontSize: 12.5 }}>
+                            预估 {activeMysqlTable.row_estimate.toLocaleString()} 行 ·{' '}
+                            {activeMysqlTable.column_count} 个字段
+                          </Text>
+                        </div>
+
+                        <div style={{ flex: 1, overflow: 'auto', padding: 12 }}>
+                          <Table
+                            size="small"
+                            rowKey="name"
+                            pagination={false}
+                            dataSource={activeMysqlTable.columns || []}
+                            locale={{ emptyText: '暂无字段详情' }}
+                            columns={[
+                              {
+                                title: '字段名',
+                                dataIndex: 'name',
+                                render: (val: string) => <Text strong>{val}</Text>,
+                              },
+                              {
+                                title: '类型',
+                                dataIndex: 'data_type',
+                                width: 140,
+                                render: (val: string) => <Tag>{val}</Tag>,
+                              },
+                              {
+                                title: '约束',
+                                width: 100,
+                                render: (_, col) =>
+                                  col.is_primary_key ? (
+                                    <Tag color="blue">主键</Tag>
+                                  ) : col.nullable ? (
+                                    <Text type="secondary" style={{ fontSize: 12 }}>
+                                      可空
+                                    </Text>
+                                  ) : (
+                                    <Text style={{ fontSize: 12 }}>必填</Text>
+                                  ),
+                              },
+                              {
+                                title: '注释',
+                                dataIndex: 'comment',
+                                render: (val: string) => val || <Text type="secondary">—</Text>,
+                              },
+                            ]}
+                          />
+                        </div>
+                      </>
+                    ) : (
+                      <div style={{ margin: 'auto' }}>
+                        <Empty description="请在左侧选择一张数据表查看字段结构" />
+                      </div>
+                    )
+                  ) : activeFileSheet ? (
+                    <>
+                      <div
+                        style={{
+                          padding: '10px 16px',
+                          borderBottom: '1px solid var(--dp-border)',
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          gap: 8,
+                        }}
+                      >
+                        <Space size={8}>
+                          <TableOutlined style={{ color: 'var(--dp-primary)' }} />
+                          <Text strong style={{ fontSize: 14 }}>
+                            {activeFileSheet.name}
+                          </Text>
+                          <Text type="secondary" style={{ fontSize: 12.5 }}>
+                            {activeFileSheet.row_estimate.toLocaleString()} 行
+                            {activeFileSheet.skipped_empty_rows > 0
+                              ? `（已跳过 ${activeFileSheet.skipped_empty_rows} 个空行）`
+                              : ''}
+                          </Text>
+                        </Space>
+                        <Segmented
+                          size="small"
+                          value={filePreviewTab}
+                          onChange={(val) => setFilePreviewTab(val as 'columns' | 'samples')}
+                          options={[
+                            { label: '字段结构', value: 'columns' },
+                            { label: '样例数据', value: 'samples' },
+                          ]}
+                        />
+                      </div>
+
+                      <div style={{ flex: 1, overflow: 'auto', padding: 12 }}>
+                        {filePreviewTab === 'columns' ? (
+                          <Table<PreviewColumnDto>
+                            size="small"
+                            rowKey="physical_name"
+                            pagination={false}
+                            dataSource={activeFileSheet.columns}
+                            columns={[
+                              {
+                                title: '列名',
+                                dataIndex: 'display_name',
+                                render: (val: string, col) => (
+                                  <Text strong>{val || col.physical_name}</Text>
+                                ),
+                              },
+                              {
+                                title: '推断类型',
+                                dataIndex: 'data_type',
+                                width: 120,
+                                render: (val: string) => <Tag>{val}</Tag>,
+                              },
+                              {
+                                title: '可空',
+                                dataIndex: 'nullable',
+                                width: 80,
+                                render: (v: boolean) => (v ? '是' : '否'),
+                              },
+                              {
+                                title: '敏感提示',
+                                dataIndex: 'sensitive_risk_reason',
+                                render: (v: string | null | undefined) =>
+                                  v ? <Tag color="warning">{v}</Tag> : <Text type="secondary">—</Text>,
+                              },
+                            ]}
+                          />
+                        ) : (
+                          <Table
+                            size="small"
+                            rowKey={(_, idx) => String(idx)}
+                            pagination={false}
+                            scroll={{ x: true }}
+                            dataSource={activeFileSheet.sample_rows}
+                            locale={{ emptyText: '暂无样例行数据' }}
+                            columns={activeFileSheet.columns.map((col) => ({
+                              title: col.display_name || col.physical_name,
+                              dataIndex: col.physical_name,
+                              key: col.physical_name,
+                              ellipsis: true,
+                              render: (val: unknown) =>
+                                val === null || val === undefined || val === '' ? (
+                                  <Text type="secondary">—</Text>
+                                ) : (
+                                  String(val)
+                                ),
+                            }))}
+                          />
+                        )}
+                      </div>
+                    </>
+                  ) : (
+                    <div style={{ margin: 'auto' }}>
+                      <Empty description="请在左侧选择一个工作表查看结构与样例" />
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginTop: 4 }}>
+                <Button onClick={() => setStep(1)}>上一步</Button>
+                <Space size={16}>
+                  {mode === 'FILE' && (
+                    <Checkbox
+                      checked={asyncImport}
+                      onChange={(e) => setAsyncImport(e.target.checked)}
+                    >
+                      后台异步导入（大文件推荐）
+                    </Checkbox>
+                  )}
+                  <Button
+                    type="primary"
+                    disabled={!canSubmit}
+                    loading={isSubmitting}
+                    onClick={() => {
+                      if (mode === 'MYSQL') {
+                        createMysqlMutation.mutate();
+                      } else {
+                        importMutation.mutate();
+                      }
+                    }}
+                  >
+                    完成并创建数据集
+                  </Button>
+                </Space>
+              </div>
+            </Space>
+          )}
+        </Card>
+      </Space>
+    </div>
   );
 }

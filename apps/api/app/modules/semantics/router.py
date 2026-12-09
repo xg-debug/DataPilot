@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, status
 from sqlalchemy.orm import Session
@@ -12,12 +12,17 @@ from app.modules.semantics import service
 from app.modules.semantics.schemas import (
     FieldBatchConfirmRequest,
     FieldUpdateRequest,
+    MetricFormulaDraftRequest,
     MetricPatchRequest,
     MetricUpsertRequest,
     RelationPatchRequest,
     RelationUpsertRequest,
+    RulePatchRequest,
+    RuleUpsertRequest,
+    SqlExampleConfirmRequest,
     SqlExamplePatchRequest,
     SqlExampleUpsertRequest,
+    StageSqlFromTurnRequest,
     TermPatchRequest,
     TermUpsertRequest,
 )
@@ -134,6 +139,17 @@ async def create_metric(
     return service.create_metric(db, current_user.id, dataset_id, payload)
 
 
+@router.post("/metrics/draft-formula")
+async def draft_metric_formula_endpoint(
+    dataset_id: str,
+    payload: MetricFormulaDraftRequest,
+    current_user: Annotated[AppUser, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    """Draft declarative metric decomposition formula & orthogonal dimensions for human review (AC-64)."""
+    return service.draft_metric_formula(db, current_user.id, dataset_id, payload)
+
+
 @router.patch("/metrics/{metric_id}")
 async def update_metric(
     dataset_id: str,
@@ -235,3 +251,77 @@ async def delete_sql_example(
     db: Annotated[Session, Depends(get_db)],
 ) -> dict:
     return service.delete_sql_example(db, current_user.id, dataset_id, example_id)
+
+
+@router.post("/sql-examples/stage-from-turn", status_code=status.HTTP_201_CREATED)
+async def stage_sql_example_from_turn(
+    dataset_id: str,
+    payload: StageSqlFromTurnRequest,
+    current_user: Annotated[AppUser, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    """Send succeeded turn SQL into DRAFT Staging queue (never auto-activated, AC-63)."""
+    return service.stage_sql_example_from_turn(db, current_user.id, dataset_id, payload)
+
+
+@router.post("/sql-examples/{example_id}/confirm")
+async def confirm_sql_example(
+    dataset_id: str,
+    example_id: str,
+    current_user: Annotated[AppUser, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)],
+    payload: Optional[SqlExampleConfirmRequest] = None,
+) -> dict:
+    """Confirm and activate a DRAFT/Staging SQL example and refresh vector index (AC-63)."""
+    return service.confirm_sql_example(db, current_user.id, dataset_id, example_id, payload)
+
+
+@router.get("/rules")
+async def list_rules(
+    dataset_id: str,
+    current_user: Annotated[AppUser, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    items = service.list_rules(db, current_user.id, dataset_id)
+    return {"dataset_id": dataset_id, "items": items, "total": len(items)}
+
+
+@router.post("/rules", status_code=status.HTTP_201_CREATED)
+async def create_rule(
+    dataset_id: str,
+    payload: RuleUpsertRequest,
+    current_user: Annotated[AppUser, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    return service.create_rule(db, current_user.id, dataset_id, payload)
+
+
+@router.patch("/rules/{rule_id}")
+async def update_rule(
+    dataset_id: str,
+    rule_id: str,
+    payload: RulePatchRequest,
+    current_user: Annotated[AppUser, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    return service.update_rule(db, current_user.id, dataset_id, rule_id, payload)
+
+
+@router.delete("/rules/{rule_id}")
+async def delete_rule(
+    dataset_id: str,
+    rule_id: str,
+    current_user: Annotated[AppUser, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    return service.delete_rule(db, current_user.id, dataset_id, rule_id)
+
+
+@router.post("/semantics/sync-embeddings")
+async def sync_dataset_semantic_embeddings(
+    dataset_id: str,
+    current_user: Annotated[AppUser, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    """Refresh vector index for all ACTIVE & authorized semantic items of this dataset."""
+    return service.sync_embeddings_for_dataset(db, current_user.id, dataset_id)

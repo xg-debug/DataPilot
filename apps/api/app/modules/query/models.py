@@ -399,3 +399,60 @@ class ExportJob(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
+
+
+class QueryTrace(Base):
+    """End-to-end observability trace for intent routing, tiered model usage, RRF pruning, and 7 nodes (D-14 / AC-60)."""
+
+    __tablename__ = "query_trace"
+    __table_args__ = (
+        Index("ix_query_trace_turn_created", "turn_id", "created_at"),
+        Index("ix_query_trace_owner_ds_created", "owner_id", "dataset_id", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    attempt_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("query_attempt.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    turn_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("query_turn.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    owner_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("app_user.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    dataset_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("dataset.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    intent_json: Mapped[dict[str, Any]] = mapped_column(_JSON_VARIANT, nullable=False, default=dict)
+    routed_agent: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="QueryAgent", server_default="QueryAgent"
+    )
+    model_tier_usage_json: Mapped[dict[str, Any]] = mapped_column(
+        _JSON_VARIANT, nullable=False, default=dict
+    )
+    retrieved_evidence_json: Mapped[dict[str, Any]] = mapped_column(
+        _JSON_VARIANT, nullable=False, default=dict
+    )
+    node_statuses_json: Mapped[dict[str, Any]] = mapped_column(
+        _JSON_VARIANT, nullable=False, default=dict
+    )
+    diagnosis_tree_json: Mapped[Optional[dict[str, Any]]] = mapped_column(
+        _JSON_VARIANT, nullable=True
+    )
+    sandbox_summary_json: Mapped[Optional[dict[str, Any]]] = mapped_column(
+        _JSON_VARIANT, nullable=True
+    )
+    total_duration_ms: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )

@@ -8,8 +8,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.core.errors import ErrorCode
+from app.core.storage import get_object_storage
 from app.modules.workers.celery_app import celery_app
 from app.modules.workers.events import TaskEventBus, get_task_event_bus
 from app.modules.workers.models import BackgroundTask
@@ -97,9 +99,30 @@ def run_tracked_stages(
             raise
 
 
+def _has_async_payload(task_id: str) -> bool:
+    try:
+        parsed_task_id = uuid.UUID(task_id)
+    except ValueError:
+        return False
+    with SessionLocal() as db:
+        row = db.scalar(select(BackgroundTask).where(BackgroundTask.id == parsed_task_id))
+        return bool(row and isinstance(row.payload_json, dict) and row.payload_json.get("raw_object_key"))
+
+
 @celery_app.task(name="datapilot.import_dataset", acks_late=True)
-def import_dataset_task(task_id: str, dataset_id: str) -> dict:
-    """Strict Excel/CSV validation & physical table import (P-02 / P-10)."""
+def import_dataset_task(task_id: str, dataset_id: str = "") -> dict:
+    """Strict Excel/CSV validation & physical table import (P-02 / P-10 / P7-07)."""
+    if _has_async_payload(task_id):
+        from app.modules.datasets.service import execute_async_file_import
+
+        with SessionLocal() as db:
+            return execute_async_file_import(
+                db,
+                task_id=task_id,
+                storage=get_object_storage(),
+                event_bus=get_task_event_bus(),
+                settings=get_settings(),
+            )
     return run_tracked_stages(
         task_id,
         stages=[
@@ -112,8 +135,19 @@ def import_dataset_task(task_id: str, dataset_id: str) -> dict:
 
 
 @celery_app.task(name="datapilot.replace_dataset", acks_late=True)
-def replace_dataset_task(task_id: str, dataset_id: str) -> dict:
-    """Copy-on-Write Excel atomic replacement (D-02 / P-08)."""
+def replace_dataset_task(task_id: str, dataset_id: str = "") -> dict:
+    """Copy-on-Write Excel atomic replacement (D-02 / P-08 / P7-07)."""
+    if _has_async_payload(task_id):
+        from app.modules.datasets.service import execute_async_file_replace
+
+        with SessionLocal() as db:
+            return execute_async_file_replace(
+                db,
+                task_id=task_id,
+                storage=get_object_storage(),
+                event_bus=get_task_event_bus(),
+                settings=get_settings(),
+            )
     return run_tracked_stages(
         task_id,
         stages=[

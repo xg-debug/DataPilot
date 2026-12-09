@@ -279,3 +279,141 @@ def test_user_cannot_read_other_users_task_details_even_with_valid_id(
     )
     assert resp.status_code == 404
     assert AppUser is not None
+
+
+def test_async_file_import_and_cow_replace_worker_execution(
+    client: TestClient,
+    db_session: Session,
+    mail_sender: InMemoryMailSender,
+    task_event_bus: InMemoryTaskEventBus,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    from openpyxl import Workbook
+
+    from app.core.storage import InMemoryObjectStorage, get_object_storage
+    from app.modules.datasets.physical_store import count_physical_rows
+    from app.modules.datasets.service import (
+        enqueue_async_file_import,
+        enqueue_async_file_replace,
+        execute_async_file_import,
+        execute_async_file_replace,
+    )
+    from app.modules.workers import tasks as worker_tasks
+
+    def _make_xlsx(rows: list[list[object]]) -> bytes:
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Orders"
+        for row in rows:
+            ws.append(row)
+        buf = io.BytesIO()
+        wb.save(buf)
+        return buf.getvalue()
+
+    storage = InMemoryObjectStorage()
+    monkeypatch.setattr(worker_tasks.import_dataset_task, "delay", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker_tasks.replace_dataset_task, "delay", lambda *_a, **_kw: None)
+
+    token, user_id = _register_activate_and_login(client, mail_sender, "async-import@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # 1. Enqueue async import & execute worker
+    v1_bytes = _make_xlsx([["order_id", "amount"], [1, 100], [2, 200]])
+    queued_import = enqueue_async_file_import(
+        db_session,
+        owner_id=user_id,
+        name="异步导入订单",
+        description="async test",
+        timezone_name="Asia/Shanghai",
+        filename="orders_v1.xlsx",
+        raw_bytes=v1_bytes,
+        content_type="application/octet-stream",
+        csv_encoding=None,
+        selected_sheets_raw=None,
+        column_types_raw=None,
+        storage=storage,
+        event_bus=task_event_bus,
+    )
+    assert queued_import["async_mode"] is True
+    assert queued_import["status"] == "QUEUED"
+
+    import_result = execute_async_file_import(
+        db_session,
+        task_id=queued_import["task_id"],
+        storage=storage,
+        event_bus=task_event_bus,
+    )
+    assert import_result["status"] == "SUCCEEDED"
+    dataset_id = import_result["dataset_id"]
+
+    ds_detail = client.get(f"/api/v1/datasets/{dataset_id}", headers=headers).json()
+    assert ds_detail["active_version_label"] == "v1"
+    assert (
+        count_physical_rows(
+            db_session.get_bind(),
+            ds_detail["tables"][0]["physical_schema"],
+            ds_detail["tables"][0]["physical_name"],
+        )
+        == 2
+    )
+
+    # 2. Failed async replace must mark task FAILED and preserve v1 intact
+    bad_bytes = _make_xlsx([["order_id", "amount"], [1, 100], [2, "无效金额"], [3, 300]])
+    queued_bad_replace = enqueue_async_file_replace(
+        db_session,
+        owner_id=user_id,
+        dataset_id=dataset_id,
+        filename="orders_bad.xlsx",
+        raw_bytes=bad_bytes,
+        content_type="application/octet-stream",
+        csv_encoding=None,
+        selected_sheets_raw=None,
+        column_types_raw=None,
+        storage=storage,
+        event_bus=task_event_bus,
+    )
+    bad_res = execute_async_file_replace(
+        db_session,
+        task_id=queued_bad_replace["task_id"],
+        storage=storage,
+        event_bus=task_event_bus,
+    )
+    assert bad_res["status"] == "FAILED"
+    after_bad = client.get(f"/api/v1/datasets/{dataset_id}", headers=headers).json()
+    assert after_bad["active_version_label"] == "v1"
+
+    # 3. Valid async replace switches atomically to v2
+    v2_bytes = _make_xlsx([["order_id", "amount"], [1, 150], [2, 250], [3, 350]])
+    queued_ok_replace = enqueue_async_file_replace(
+        db_session,
+        owner_id=user_id,
+        dataset_id=dataset_id,
+        filename="orders_v2.xlsx",
+        raw_bytes=v2_bytes,
+        content_type="application/octet-stream",
+        csv_encoding=None,
+        selected_sheets_raw=None,
+        column_types_raw=None,
+        storage=storage,
+        event_bus=task_event_bus,
+    )
+    ok_res = execute_async_file_replace(
+        db_session,
+        task_id=queued_ok_replace["task_id"],
+        storage=storage,
+        event_bus=task_event_bus,
+    )
+    assert ok_res["status"] == "SUCCEEDED"
+    after_ok = client.get(f"/api/v1/datasets/{dataset_id}", headers=headers).json()
+    assert after_ok["active_version_label"] == "v2"
+    assert (
+        count_physical_rows(
+            db_session.get_bind(),
+            after_ok["tables"][0]["physical_schema"],
+            after_ok["tables"][0]["physical_name"],
+        )
+        == 3
+    )
+    assert get_object_storage is not None

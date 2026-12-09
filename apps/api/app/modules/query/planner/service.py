@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from dataclasses import dataclass, field
@@ -50,6 +51,8 @@ _TIME_KEYWORDS: tuple[tuple[str, str], ...] = (
 
 _UNCONFIGURED_KPI_PHRASES: tuple[str, ...] = (
     "毛利率",
+    "净毛利",
+    "毛利",
     "净利率",
     "客单价",
     "留存率",
@@ -112,6 +115,7 @@ class PlannerContext:
     terms: List[Dict[str, Any]]
     sql_examples: List[Dict[str, Any]]
     llm_context_payload: Dict[str, Any]
+    rules: List[Dict[str, Any]] = field(default_factory=list)
     temporary_metrics: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
 
@@ -347,6 +351,7 @@ def build_planner_context(db: Session, dataset: Dataset, dialect: str) -> Planne
         "metrics": trusted.get("metrics", []),
         "relations": trusted.get("relations", []),
         "terms": trusted.get("terms", []),
+        "table_rules": trusted.get("rules", []),
         "sql_examples": trusted.get("sql_examples", []),
     }
     return PlannerContext(
@@ -361,6 +366,7 @@ def build_planner_context(db: Session, dataset: Dataset, dialect: str) -> Planne
         terms=list(trusted.get("terms", [])),
         sql_examples=list(trusted.get("sql_examples", [])),
         llm_context_payload=llm_context,
+        rules=list(trusted.get("rules", [])),
     )
 
 
@@ -596,20 +602,54 @@ def resolve_query_plan(
         for mr in metric_refs
         if mr.metric_id in context.metrics_by_id
     }
+    metric_name_tokens = {
+        str(context.metrics_by_id[mr.metric_id].get("name") or "").strip().lower()
+        for mr in metric_refs
+        if mr.metric_id in context.metrics_by_id
+    } | {
+        str(context.allowed_fields_by_id[fid].get("physical_name") or "").strip().lower()
+        for fid in metric_field_ids
+        if fid in context.allowed_fields_by_id
+    }
     filter_field_ids = {f.field_id for f in new_filters}
-    for fld in mentioned_fields:
+
+    # Prefer fields residing on base_table_id when multiple sheets share column names
+    base_table_field_keys = {
+        (str(f.get("physical_name") or "").lower(), str(f.get("display_name") or "").lower())
+        for f in mentioned_fields
+        if str(f.get("table_id")) == base_table_id
+    }
+    seen_dim_phys: set[str] = set()
+    ordered_fields = sorted(
+        mentioned_fields,
+        key=lambda f: 0 if str(f.get("table_id")) == base_table_id else 1,
+    )
+    for fld in ordered_fields:
         fid = str(fld["id"])
         if fid in filter_field_ids:
             continue
         disp = str(fld.get("display_name") or "")
         phys = str(fld.get("physical_name") or "")
+        fkey = (phys.lower(), disp.lower())
+        if str(fld.get("table_id")) != base_table_id and fkey in base_table_field_keys:
+            continue
+        if phys.lower() in seen_dim_phys:
+            continue
         by_group = any(
             re.search(rf"(?:按|分|不同|各)\s*{re.escape(name)}", combined_text, re.IGNORECASE)
             for name in (disp, phys)
             if name
         )
+        is_bound_metric_shadow = (
+            str(fld.get("table_id")) != base_table_id
+            and (phys.lower() in metric_name_tokens or disp.lower() in metric_name_tokens)
+            and not by_group
+        )
+        if is_bound_metric_shadow:
+            continue
         if by_group or (metric_refs and not _is_time_field(fld) and fid not in metric_field_ids):
             new_dims.append(DimensionRef(field_id=fid, alias=disp or phys))
+            seen_dim_phys.add(phys.lower())
             basis.append(f"分组维度: {disp or phys}")
     if new_dims:
         dimensions = new_dims
@@ -693,6 +733,36 @@ def resolve_query_plan(
     join_relation_ids = _find_join_relations(
         base_table_id, referenced_table_ids, context.relations_by_id
     )
+
+    # Inject active table-level mandatory business rules (FR-13 / AC-62)
+    involved_table_ids = {base_table_id, *referenced_table_ids}
+    existing_filter_sigs = {
+        (f.field_id, f.op, json.dumps(f.value, sort_keys=True, default=str))
+        if isinstance(f.value, (list, dict))
+        else (f.field_id, f.op, str(f.value))
+        for f in filters
+    }
+    for rule in context.rules:
+        if str(rule.get("table_id") or "") not in involved_table_ids:
+            continue
+        applied_rule = False
+        for flt in rule.get("filter_spec") or []:
+            fid = str(flt.get("field_id") or "")
+            op = str(flt.get("op") or "")
+            val = flt.get("value")
+            if fid not in context.allowed_fields_by_id or not op:
+                continue
+            sig = (
+                (fid, op, json.dumps(val, sort_keys=True, default=str))
+                if isinstance(val, (list, dict))
+                else (fid, op, str(val))
+            )
+            if sig not in existing_filter_sigs:
+                filters.append(FilterCondition(field_id=fid, op=op, value=val))
+                existing_filter_sigs.add(sig)
+                applied_rule = True
+        if applied_rule:
+            basis.append(f"应用表级口径规则: {rule.get('name')}")
 
     # Order by
     if metric_refs and any(tok in text_lower for tok in ("降序", "从高到低", "top", "前", "最多", "最高")):

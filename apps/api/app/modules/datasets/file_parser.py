@@ -595,7 +595,7 @@ def _process_raw_sheet(
     )
 
 
-def _check_file_extension_and_size(
+def check_file_extension_and_size(
     filename: str,
     raw_bytes: bytes,
     settings: Settings,
@@ -719,7 +719,7 @@ def preview_file(
     """Preview sheets, encoding, inferred types, skipped empty rows, and strict issues."""
     cfg = settings or get_settings()
     started_at = time.monotonic()
-    source_type = _check_file_extension_and_size(filename, raw_bytes, cfg)
+    source_type = check_file_extension_and_size(filename, raw_bytes, cfg)
     detected_encoding, loaded_sheets = _load_raw_sheets(
         source_type=source_type,
         filename=filename,
@@ -803,7 +803,7 @@ def parse_file_strict(
     """Strictly parse and validate Excel/CSV; raise IMPORT_VALIDATION_FAILED on any error."""
     cfg = settings or get_settings()
     started_at = time.monotonic()
-    source_type = _check_file_extension_and_size(filename, raw_bytes, cfg)
+    source_type = check_file_extension_and_size(filename, raw_bytes, cfg)
     detected_encoding, loaded_sheets = _load_raw_sheets(
         source_type=source_type,
         filename=filename,

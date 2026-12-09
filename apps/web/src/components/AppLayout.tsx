@@ -89,6 +89,8 @@ export function AppLayout() {
     return found || '/workbench';
   }, [location.pathname]);
 
+  const isQueryRoute = activeRouteKey === '/query';
+
   const currentLabel = PAGE_LABELS[activeRouteKey] || '工作台';
   const pendingFeedbackCount = feedbacks.filter((f) => f.status === 'PENDING').length;
   const activeTaskCount = tasks.filter(
@@ -169,7 +171,7 @@ export function AppLayout() {
           <button
             type="button"
             className="dp-primary-cta"
-            onClick={() => navigate('/query')}
+            onClick={() => navigate('/query', { state: { startNew: Date.now() } })}
           >
             <MessageOutlined />
             <span>新建问数</span>
@@ -341,7 +343,19 @@ export function AppLayout() {
           </Space>
         </Header>
 
-        <Content style={{ padding: '24px 28px', overflowX: 'hidden' }}>
+        <Content
+          style={
+            isQueryRoute
+              ? {
+                  padding: '16px 20px',
+                  height: 'calc(100vh - 56px)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  overflow: 'hidden',
+                }
+              : { padding: '24px 28px', overflowX: 'hidden' }
+          }
+        >
           <Outlet />
         </Content>
       </Layout>

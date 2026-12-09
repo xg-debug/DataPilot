@@ -14,6 +14,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     Uuid,
     func,
 )
@@ -122,6 +123,10 @@ class MetricDefinition(Base):
             "aggregation IN ('SUM', 'COUNT', 'COUNT_DISTINCT', 'AVG', 'MAX', 'MIN')",
             name="ck_metric_definition_aggregation",
         ),
+        CheckConstraint(
+            "formula_type IN ('SIMPLE', 'MULTIPLICATIVE', 'ADDITIVE', 'RATIO')",
+            name="ck_metric_definition_formula_type",
+        ),
         CheckConstraint(_SEMANTIC_STATUS_SQL, name="ck_metric_definition_status"),
         Index("ix_metric_definition_dataset_name", "dataset_id", "name"),
     )
@@ -148,6 +153,15 @@ class MetricDefinition(Base):
     filters: Mapped[list[dict[str, Any]]] = mapped_column(
         _JSON_VARIANT, nullable=False, default=list
     )
+    formula_type: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="SIMPLE", server_default="SIMPLE"
+    )
+    decomposition_json: Mapped[Optional[dict[str, Any]]] = mapped_column(
+        _JSON_VARIANT, nullable=True
+    )
+    attribution_dimensions_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        _JSON_VARIANT, nullable=False, default=list
+    )
     default_time_field_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("dataset_field.id", ondelete="SET NULL"),
@@ -172,6 +186,10 @@ class SqlExample(Base):
     __tablename__ = "sql_example"
     __table_args__ = (
         CheckConstraint("dialect IN ('postgresql', 'mysql')", name="ck_sql_example_dialect"),
+        CheckConstraint(
+            "source IN ('MANUAL', 'STAGING_FROM_TURN', 'FEEDBACK_FIX')",
+            name="ck_sql_example_source",
+        ),
         CheckConstraint(_SEMANTIC_STATUS_SQL, name="ck_sql_example_status"),
         Index("ix_sql_example_dataset_status_dialect", "dataset_id", "status", "dialect"),
     )
@@ -189,6 +207,10 @@ class SqlExample(Base):
     dependency_field_ids: Mapped[list[str]] = mapped_column(
         _JSON_VARIANT, nullable=False, default=list
     )
+    source: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="MANUAL", server_default="MANUAL"
+    )
+    source_turn_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid(as_uuid=True), nullable=True)
     human_confirmed: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="0"
     )
@@ -207,6 +229,81 @@ class SqlExample(Base):
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class SemanticRule(Base):
+    """Table-scoped mandatory business filter rule requiring human activation (FR-13 / AC-62)."""
+
+    __tablename__ = "semantic_rule"
+    __table_args__ = (
+        CheckConstraint(_SEMANTIC_STATUS_SQL, name="ck_semantic_rule_status"),
+        Index("ix_semantic_rule_dataset_table_status", "dataset_id", "table_id", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    dataset_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("dataset.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    table_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("dataset_table.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    filter_spec_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        _JSON_VARIANT, nullable=False, default=list
+    )
+    status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="DRAFT", server_default="DRAFT"
+    )
+    affected_reason: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class SemanticEmbedding(Base):
+    """Owner- and dataset-scoped embedding index for RRF hybrid retrieval (D-15 / AC-61)."""
+
+    __tablename__ = "semantic_embedding"
+    __table_args__ = (
+        CheckConstraint(
+            "target_type IN ('TABLE', 'FIELD', 'METRIC', 'TERM', 'RULE', 'SQL_EXAMPLE')",
+            name="ck_semantic_embedding_target_type",
+        ),
+        UniqueConstraint("dataset_id", "target_type", "target_id", name="uq_sem_emb_target"),
+        Index("ix_semantic_embedding_owner_ds_type", "owner_id", "dataset_id", "target_type"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    owner_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("app_user.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    dataset_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("dataset.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    target_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    target_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    content_text: Mapped[str] = mapped_column(Text, nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    embedding_json: Mapped[list[float]] = mapped_column(_JSON_VARIANT, nullable=False, default=list)
+    embedding_model: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="", server_default=""
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()

@@ -82,6 +82,41 @@ export function listDatasources() {
   return apiFetch<{ items: DatasourceDto[]; total: number }>('/datasources');
 }
 
+export interface MysqlTableColumnPreview {
+  name: string;
+  data_type: string;
+  nullable: boolean;
+  comment: string;
+  is_primary_key: boolean;
+}
+
+export interface MysqlAvailableTableDto {
+  name: string;
+  object_type: string;
+  row_estimate: number;
+  comment?: string;
+  column_count: number;
+  columns?: MysqlTableColumnPreview[];
+}
+
+export interface PreviewColumnDto {
+  physical_name: string;
+  display_name: string;
+  data_type: string;
+  nullable: boolean;
+  sensitive_risk_reason?: string | null;
+}
+
+export interface PreviewValidationIssueDto {
+  sheet: string;
+  row_number: number | null;
+  column: string | null;
+  raw_value: string | null;
+  expected_type: string | null;
+  reason: string;
+  message: string;
+}
+
 export function testDatasource(payload: {
   host: string;
   port: number;
@@ -92,11 +127,19 @@ export function testDatasource(payload: {
   return apiFetch<{
     connected: boolean;
     server_version: string;
-    available_tables: { name: string; object_type: string; row_estimate: number; column_count: number }[];
+    available_tables: MysqlAvailableTableDto[];
   }>('/datasources/test', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
+}
+
+export function listDatasourceTables(datasourceId: string) {
+  return apiFetch<{
+    datasource_id: string;
+    database: string;
+    items: MysqlAvailableTableDto[];
+  }>(`/datasources/${encodeURIComponent(datasourceId)}/tables`);
 }
 
 export function createDatasource(payload: {
@@ -147,18 +190,26 @@ export function previewDatasetFile(formData: FormData) {
       row_estimate: number;
       column_count: number;
       skipped_empty_rows: number;
-      columns: Record<string, unknown>[];
+      columns: PreviewColumnDto[];
       sample_rows: Record<string, unknown>[];
     }[];
-    issues: Record<string, unknown>[];
+    issues: PreviewValidationIssueDto[];
   }>('/datasets/preview', {
     method: 'POST',
     body: formData,
   });
 }
 
+export interface AsyncDatasetTaskResponse {
+  task_id: string;
+  status: 'QUEUED';
+  task_type: string;
+  async_mode: true;
+  dataset_id?: string;
+}
+
 export function importDatasetFile(formData: FormData) {
-  return apiFetch<DatasetDto & { task_id: string }>('/datasets/import', {
+  return apiFetch<(DatasetDto & { task_id: string }) | AsyncDatasetTaskResponse>('/datasets/import', {
     method: 'POST',
     body: formData,
   });

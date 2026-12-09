@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from functools import lru_cache
-from typing import Any, Dict, Optional, Protocol
+from typing import Any, Dict, Literal, Optional, Protocol
 
 import httpx
 from fastapi import status
@@ -21,19 +22,35 @@ class LLMClient(Protocol):
 
 
 class OpenAICompatibleLLMClient:
-    """OpenAI-compatible REST gateway client raising 503 MODEL_UNAVAILABLE when unconfigured/down."""
+    """OpenAI-compatible REST gateway client supporting Bailian fast/strong model tiers."""
 
     def __init__(self, settings: Optional[Settings] = None) -> None:
         self._settings = settings or get_settings()
+        self._last_usage: Optional[Dict[str, Any]] = None
 
-    def generate_sql_candidate(self, *, system_prompt: str, user_prompt: str) -> Dict[str, Any]:
+    def pop_last_usage(self) -> Optional[Dict[str, Any]]:
+        usage = self._last_usage
+        self._last_usage = None
+        return usage
+
+    def _call_chat_completion(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        tier: Literal["fast", "strong"] = "strong",
+    ) -> tuple[str, Dict[str, Any]]:
         api_base = (self._settings.llm_api_base or "").strip()
-        model = (self._settings.llm_model or "").strip()
+        model = (
+            self._settings.resolved_fast_model
+            if tier == "fast"
+            else self._settings.resolved_strong_model
+        )
         api_key = (self._settings.llm_api_key or "").strip()
         if not api_base or not model:
             raise AppError(
                 code=ErrorCode.MODEL_UNAVAILABLE,
-                message="当前未配置可用大模型服务，请配置 LLM_API_BASE 与 LLM_MODEL 后重试。",
+                message="当前未配置可用大模型服务，请配置 LLM_API_BASE 与对应模型名称后重试。",
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
 
@@ -50,6 +67,7 @@ class OpenAICompatibleLLMClient:
                 {"role": "user", "content": user_prompt},
             ],
         }
+        started = time.perf_counter()
         try:
             with httpx.Client(timeout=self._settings.llm_timeout_seconds) as client:
                 resp = client.post(url, headers=headers, json=payload)
@@ -60,6 +78,7 @@ class OpenAICompatibleLLMClient:
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             ) from exc
 
+        duration_ms = int((time.perf_counter() - started) * 1000)
         if resp.status_code >= 400:
             raise AppError(
                 code=ErrorCode.MODEL_UNAVAILABLE,
@@ -77,14 +96,57 @@ class OpenAICompatibleLLMClient:
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             ) from exc
 
-        return _parse_llm_sql_response(content)
+        usage_raw = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+        usage = {
+            "tier": tier,
+            "model": model,
+            "prompt_tokens": int(usage_raw.get("prompt_tokens") or 0),
+            "completion_tokens": int(usage_raw.get("completion_tokens") or 0),
+            "duration_ms": duration_ms,
+        }
+        return content, usage
+
+    def complete_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        tier: Literal["fast", "strong"] = "fast",
+    ) -> Dict[str, Any]:
+        """Execute a structured JSON completion on fast or strong model tier with usage telemetry."""
+        content, usage = self._call_chat_completion(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            tier=tier,
+        )
+        cleaned = _strip_markdown_fence(content)
+        parsed = json.loads(cleaned)
+        if not isinstance(parsed, dict):
+            raise TypeError("LLM JSON response is not an object.")
+        return {"parsed": parsed, "usage": usage}
+
+    def generate_sql_candidate(self, *, system_prompt: str, user_prompt: str) -> Dict[str, Any]:
+        content, usage = self._call_chat_completion(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            tier="strong",
+        )
+        self._last_usage = usage
+        out = _parse_llm_sql_response(content)
+        out["_usage"] = usage
+        return out
 
 
-def _parse_llm_sql_response(content: str) -> Dict[str, Any]:
+def _strip_markdown_fence(content: str) -> str:
     cleaned = content.strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json|sql)?\s*", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"\s*```$", "", cleaned)
+    return cleaned.strip()
+
+
+def _parse_llm_sql_response(content: str) -> Dict[str, Any]:
+    cleaned = _strip_markdown_fence(content)
 
     try:
         parsed = json.loads(cleaned)

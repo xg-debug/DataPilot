@@ -126,6 +126,27 @@ def validate_mysql_target(host: str, port: int, settings: Optional[Settings] = N
             )
 
 
+def serialize_introspected_table(table: IntrospectedTable) -> Dict[str, Any]:
+    """Serialize introspected table metadata and column definitions for API responses."""
+    return {
+        "name": table.physical_name,
+        "object_type": table.object_type,
+        "row_estimate": table.row_estimate,
+        "comment": table.comment,
+        "column_count": len(table.columns),
+        "columns": [
+            {
+                "name": col.physical_name,
+                "data_type": col.data_type,
+                "nullable": col.nullable,
+                "comment": col.comment,
+                "is_primary_key": col.is_primary_key,
+            }
+            for col in table.columns
+        ],
+    }
+
+
 class PyMySQLInspector:
     """Real read-only PyMySQL inspector with strict timeouts and zero writes."""
 
@@ -193,16 +214,7 @@ class PyMySQLInspector:
             return {
                 "connected": True,
                 "server_version": str(row.get("version", "")),
-                "available_tables": [
-                    {
-                        "name": t.physical_name,
-                        "object_type": t.object_type,
-                        "row_estimate": t.row_estimate,
-                        "comment": t.comment,
-                        "column_count": len(t.columns),
-                    }
-                    for t in tables
-                ],
+                "available_tables": [serialize_introspected_table(t) for t in tables],
             }
         finally:
             conn.close()
@@ -340,16 +352,7 @@ class InMemoryMySQLInspector:
         return {
             "connected": True,
             "server_version": "8.0.36-readonly-mock",
-            "available_tables": [
-                {
-                    "name": t.physical_name,
-                    "object_type": t.object_type,
-                    "row_estimate": t.row_estimate,
-                    "comment": t.comment,
-                    "column_count": len(t.columns),
-                }
-                for t in tables
-            ],
+            "available_tables": [serialize_introspected_table(t) for t in tables],
         }
 
     def introspect_schema(

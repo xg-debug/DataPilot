@@ -16,6 +16,28 @@ export interface SemanticTermDto {
   revision: number;
 }
 
+export type FormulaTypeDto = 'SIMPLE' | 'MULTIPLICATIVE' | 'ADDITIVE' | 'RATIO';
+
+export interface MetricFactorDto {
+  name: string;
+  label: string;
+  kind: 'column' | 'ratio';
+  column_field_id?: string | null;
+  numerator_field_id?: string | null;
+  denominator_field_id?: string | null;
+}
+
+export interface MetricDecompositionDto {
+  total_field_id: string;
+  factors: MetricFactorDto[];
+}
+
+export interface AttributionDimensionDto {
+  field_id: string;
+  label: string;
+  perspective: 'goods' | 'place' | 'user' | 'business' | 'other';
+}
+
 export interface SemanticMetricDto {
   id: string;
   dataset_id: string;
@@ -25,10 +47,38 @@ export interface SemanticMetricDto {
   aggregation: 'SUM' | 'COUNT' | 'COUNT_DISTINCT' | 'AVG' | 'MAX' | 'MIN';
   field_id: string | null;
   filters: { field_id: string; op: string; value?: unknown }[];
+  formula_type?: FormulaTypeDto;
+  decomposition?: MetricDecompositionDto | null;
+  attribution_dimensions?: AttributionDimensionDto[];
   default_time_field_id: string | null;
   status: SemanticStatusDto;
   affected_reason: string | null;
   revision: number;
+}
+
+export interface SemanticRuleDto {
+  id: string;
+  dataset_id: string;
+  table_id: string;
+  name: string;
+  description: string;
+  filter_spec: { field_id: string; op: string; value?: unknown }[];
+  status: SemanticStatusDto;
+  affected_reason: string | null;
+  revision: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface MetricFormulaDraftResponse {
+  table_id: string;
+  metric_name: string;
+  field_id: string;
+  aggregation: string;
+  formula_type: FormulaTypeDto;
+  decomposition: MetricDecompositionDto;
+  attribution_dimensions: AttributionDimensionDto[];
+  status: SemanticStatusDto;
 }
 
 export interface TableRelationDto {
@@ -230,5 +280,83 @@ export function deleteSqlExample(datasetId: string, exampleId: string) {
   return apiFetch<{ deleted: boolean; id?: string }>(
     `/datasets/${encodeURIComponent(datasetId)}/sql-examples/${encodeURIComponent(exampleId)}`,
     { method: 'DELETE' }
+  );
+}
+
+export function draftMetricFormula(
+  datasetId: string,
+  payload: { table_id: string; metric_name?: string; total_field_id?: string | null }
+) {
+  return apiFetch<MetricFormulaDraftResponse>(
+    `/datasets/${encodeURIComponent(datasetId)}/metrics/draft-formula`,
+    { method: 'POST', body: JSON.stringify(payload) }
+  );
+}
+
+export function stageSqlExampleFromTurn(
+  datasetId: string,
+  payload: { turn_id: string; business_note?: string }
+) {
+  return apiFetch<SqlExampleDto>(
+    `/datasets/${encodeURIComponent(datasetId)}/sql-examples/stage-from-turn`,
+    { method: 'POST', body: JSON.stringify(payload) }
+  );
+}
+
+export function confirmSqlExample(
+  datasetId: string,
+  exampleId: string,
+  payload?: { business_note?: string; question?: string }
+) {
+  return apiFetch<SqlExampleDto>(
+    `/datasets/${encodeURIComponent(datasetId)}/sql-examples/${encodeURIComponent(exampleId)}/confirm`,
+    { method: 'POST', body: payload ? JSON.stringify(payload) : undefined }
+  );
+}
+
+export function listRules(datasetId: string) {
+  return apiFetch<{ dataset_id: string; items: SemanticRuleDto[]; total: number }>(
+    `/datasets/${encodeURIComponent(datasetId)}/rules`
+  );
+}
+
+export function createRule(
+  datasetId: string,
+  payload: {
+    table_id: string;
+    name: string;
+    description?: string;
+    filter_spec: { field_id: string; op: string; value?: unknown }[];
+    status?: SemanticStatusDto;
+  }
+) {
+  return apiFetch<SemanticRuleDto>(`/datasets/${encodeURIComponent(datasetId)}/rules`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateRule(
+  datasetId: string,
+  ruleId: string,
+  payload: Record<string, unknown>
+) {
+  return apiFetch<SemanticRuleDto>(
+    `/datasets/${encodeURIComponent(datasetId)}/rules/${encodeURIComponent(ruleId)}`,
+    { method: 'PATCH', body: JSON.stringify(payload) }
+  );
+}
+
+export function deleteRule(datasetId: string, ruleId: string) {
+  return apiFetch<{ deleted: boolean; id?: string }>(
+    `/datasets/${encodeURIComponent(datasetId)}/rules/${encodeURIComponent(ruleId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export function syncSemanticEmbeddings(datasetId: string) {
+  return apiFetch<{ indexed_count: number; dataset_id: string }>(
+    `/datasets/${encodeURIComponent(datasetId)}/semantics/sync-embeddings`,
+    { method: 'POST' }
   );
 }

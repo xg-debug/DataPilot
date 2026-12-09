@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, File, Form, UploadFile, status
+from fastapi.responses import JSONResponse
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
@@ -20,6 +21,7 @@ from app.modules.datasets.schemas import (
 from app.modules.identity.deps import get_current_active_user
 from app.modules.identity.models import AppUser
 from app.modules.workers.events import TaskEventBus, get_task_event_bus
+from app.modules.workers.tasks import import_dataset_task, replace_dataset_task
 
 router = APIRouter(tags=["datasets"], dependencies=[Depends(get_current_active_user)])
 
@@ -77,6 +79,24 @@ async def delete_datasource(
     return service.delete_datasource(db, owner_id=current_user.id, datasource_id=datasource_id)
 
 
+@router.get("/datasources/{datasource_id}/tables")
+async def list_datasource_tables(
+    datasource_id: str,
+    current_user: Annotated[AppUser, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)],
+    inspector: Annotated[MySQLInspector, Depends(get_mysql_inspector)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict:
+    """Discover readable tables and columns for an owned MySQL datasource."""
+    return service.list_datasource_tables(
+        db,
+        owner_id=current_user.id,
+        datasource_id=datasource_id,
+        inspector=inspector,
+        settings=settings,
+    )
+
+
 @router.get("/datasets")
 async def list_datasets(
     current_user: Annotated[AppUser, Depends(get_current_active_user)],
@@ -129,9 +149,30 @@ async def import_dataset(
     csv_encoding: Annotated[Optional[str], Form()] = None,
     selected_sheets: Annotated[Optional[str], Form()] = None,
     column_types: Annotated[Optional[str], Form()] = None,
-) -> dict:
-    """Strictly validate and import Excel (.xlsx) or CSV into versioned physical tables (P2-01)."""
+    async_mode: Annotated[bool, Form()] = False,
+):
+    """Strictly validate and import Excel (.xlsx) or CSV into versioned physical tables (P2-01 / P7-07)."""
     raw_bytes = await file.read(max(1, settings.upload_max_mb) * 1024 * 1024 + 1)
+    if async_mode:
+        queued = service.enqueue_async_file_import(
+            db,
+            owner_id=current_user.id,
+            name=name,
+            description=description,
+            timezone_name=timezone,
+            filename=file.filename or "",
+            raw_bytes=raw_bytes,
+            content_type=file.content_type or "application/octet-stream",
+            csv_encoding=csv_encoding,
+            selected_sheets_raw=selected_sheets,
+            column_types_raw=column_types,
+            storage=storage,
+            event_bus=event_bus,
+            settings=settings,
+        )
+        import_dataset_task.delay(queued["task_id"], "")
+        return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=queued)
+
     return service.import_file_dataset(
         db,
         owner_id=current_user.id,
@@ -202,9 +243,28 @@ async def replace_dataset(
     csv_encoding: Annotated[Optional[str], Form()] = None,
     selected_sheets: Annotated[Optional[str], Form()] = None,
     column_types: Annotated[Optional[str], Form()] = None,
-) -> dict:
-    """Copy-on-Write atomic Excel/CSV replacement with Schema Diff & lease protection (P2-02)."""
+    async_mode: Annotated[bool, Form()] = False,
+):
+    """Copy-on-Write atomic Excel/CSV replacement with Schema Diff & lease protection (P2-02 / P7-07)."""
     raw_bytes = await file.read(max(1, settings.upload_max_mb) * 1024 * 1024 + 1)
+    if async_mode:
+        queued = service.enqueue_async_file_replace(
+            db,
+            owner_id=current_user.id,
+            dataset_id=dataset_id,
+            filename=file.filename or "",
+            raw_bytes=raw_bytes,
+            content_type=file.content_type or "application/octet-stream",
+            csv_encoding=csv_encoding,
+            selected_sheets_raw=selected_sheets,
+            column_types_raw=column_types,
+            storage=storage,
+            event_bus=event_bus,
+            settings=settings,
+        )
+        replace_dataset_task.delay(queued["task_id"], dataset_id)
+        return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=queued)
+
     return service.replace_file_dataset(
         db,
         owner_id=current_user.id,

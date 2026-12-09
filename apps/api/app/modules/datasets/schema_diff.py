@@ -8,8 +8,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.modules.datasets.models import Dataset, DatasetField, DatasetTable
+from app.modules.query.attribution.formula import extract_decomposition_field_ids
 from app.modules.semantics.models import (
     MetricDefinition,
+    SemanticRule,
     SemanticTerm,
     SqlExample,
     TableRelation,
@@ -198,6 +200,7 @@ def apply_schema_sync_and_invalidate(
     invalidated_relations: List[str] = []
     invalidated_terms: List[str] = []
     invalidated_examples: List[str] = []
+    invalidated_rules: List[str] = []
 
     if affected_field_ids or removed_table_ids:
         metrics = db.scalars(
@@ -212,6 +215,10 @@ def apply_schema_sync_and_invalidate(
                 for flt in (metric.filters or [])
                 if isinstance(flt, dict) and flt.get("field_id")
             }
+            decomp_field_ids = extract_decomposition_field_ids(
+                getattr(metric, "decomposition_json", None),
+                getattr(metric, "attribution_dimensions_json", None),
+            )
             is_affected = (
                 metric.table_id in removed_table_ids
                 or (metric.field_id is not None and metric.field_id in affected_field_ids)
@@ -219,7 +226,7 @@ def apply_schema_sync_and_invalidate(
                     metric.default_time_field_id is not None
                     and metric.default_time_field_id in affected_field_ids
                 )
-                or bool(filter_field_ids & affected_field_id_strs)
+                or bool((filter_field_ids | decomp_field_ids) & affected_field_id_strs)
             )
             if is_affected:
                 metric.status = "NEEDS_REVALIDATION"
@@ -280,6 +287,23 @@ def apply_schema_sync_and_invalidate(
                 ex.affected_reason = "示例依赖的字段已被删除或类型变更"
                 invalidated_examples.append(str(ex.id))
 
+        rules = db.scalars(
+            select(SemanticRule).where(
+                SemanticRule.dataset_id == dataset.id,
+                SemanticRule.status == "ACTIVE",
+            )
+        ).all()
+        for rule in rules:
+            rule_fids = {
+                str(flt.get("field_id"))
+                for flt in (rule.filter_spec_json or [])
+                if isinstance(flt, dict) and flt.get("field_id")
+            }
+            if rule.table_id in removed_table_ids or bool(rule_fids & affected_field_id_strs):
+                rule.status = "NEEDS_REVALIDATION"
+                rule.affected_reason = "表级口径规则依赖的表或字段已发生 Schema 变更"
+                invalidated_rules.append(rule.name)
+
     has_schema_change = bool(
         added_tables or removed_tables or added_fields or removed_fields or changed_type_fields
     )
@@ -297,4 +321,5 @@ def apply_schema_sync_and_invalidate(
         "invalidated_relations": invalidated_relations,
         "invalidated_terms": invalidated_terms,
         "invalidated_examples": invalidated_examples,
+        "invalidated_rules": invalidated_rules,
     }

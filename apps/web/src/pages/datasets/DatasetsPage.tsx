@@ -2,7 +2,6 @@ import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Alert,
   Button,
   Card,
   Input,
@@ -85,7 +84,7 @@ export function DatasetsPage() {
     onError: (err) => {
       if (err instanceof ApiError && err.status === 409) {
         Modal.error({
-          title: `无法删除 MySQL 连接 (${err.code})`,
+          title: '无法删除 MySQL 连接',
           content: err.message,
         });
       } else {
@@ -223,7 +222,7 @@ export function DatasetsPage() {
                       render: (v: string, rec) => (
                         <Space>
                           <Tag color={v === 'MYSQL' ? 'geekblue' : v === 'EXCEL' ? 'blue' : 'cyan'}>
-                            {v}
+                            {v === 'MYSQL' ? 'MySQL' : v === 'EXCEL' ? 'Excel' : 'CSV'}
                           </Tag>
                           {rec.active_version_label && (
                             <Tag color="geekblue">{rec.active_version_label}</Tag>
@@ -237,11 +236,12 @@ export function DatasetsPage() {
                       width: 110,
                     },
                     {
-                      title: '修订版本',
-                      width: 140,
+                      title: '版本与更新',
+                      width: 150,
                       render: (_, rec) => (
                         <Text type="secondary" style={{ fontSize: 12 }}>
-                          Schema v{rec.schema_revision} / 语义 v{rec.semantic_revision}
+                          {rec.active_version_label || `v${rec.schema_revision}`} ·{' '}
+                          {new Date(rec.updated_at).toLocaleDateString()}
                         </Text>
                       ),
                     },
@@ -295,13 +295,6 @@ export function DatasetsPage() {
             label: `MySQL 连接管理 (${datasources.length})`,
             children: (
               <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-                <Alert
-                  type="info"
-                  showIcon
-                  message="数据源引用保护机制"
-                  description="MySQL 连接作为独立资产加密持久化；当任意数据集引用该连接时禁止删除；删除数据集不会自动删除底层连接，仅当无数据集引用且手动确认后才会清除凭证。"
-                />
-
                 <Table<DatasourceDto>
                   rowKey="id"
                   loading={datasourcesQuery.isLoading}
@@ -350,15 +343,30 @@ export function DatasetsPage() {
                     {
                       title: '操作',
                       render: (_, rec) => (
-                        <Button
-                          size="small"
-                          danger
-                          icon={<DeleteOutlined />}
-                          loading={deleteDatasourceMutation.isPending}
-                          onClick={() => handleTryDeleteDatasource(rec)}
-                        >
-                          删除连接
-                        </Button>
+                        <Space>
+                          <Button
+                            size="small"
+                            type="primary"
+                            ghost
+                            icon={<PlusOutlined />}
+                            onClick={() =>
+                              navigate('/datasets/new', {
+                                state: { mode: 'MYSQL', datasourceId: rec.id },
+                              })
+                            }
+                          >
+                            新建数据集
+                          </Button>
+                          <Button
+                            size="small"
+                            danger
+                            icon={<DeleteOutlined />}
+                            loading={deleteDatasourceMutation.isPending}
+                            onClick={() => handleTryDeleteDatasource(rec)}
+                          >
+                            删除连接
+                          </Button>
+                        </Space>
                       ),
                     },
                   ]}
