@@ -76,7 +76,15 @@ class IntentAgent:
                 "Output ONLY valid JSON matching schema: "
                 "{\"intent_type\":\"data_query|attribution|deep_analysis|clarify|unsupported\","
                 "\"secondary_intents\":[],\"confidence\":0.9,\"metric_hints\":[],"
-                "\"dimension_hints\":[],\"time_window\":null,\"compare_window\":null}."
+                "\"dimension_hints\":[],\"time_window\":null,\"compare_window\":null}.\n"
+                "Classification rules:\n"
+                "- attribution: asking WHY a metric increased, decreased, or fluctuated between periods, "
+                "or requesting root-cause/driver decomposition (e.g. 为什么/原因/增长原因/归因/主因/拆解/波动/下降/上涨).\n"
+                "- deep_analysis: requesting Pareto 80/20 (帕累托/二八/集中度), quantiles/percentiles/median "
+                "(分位数/中位数), correlation (相关性), distribution (分布), or pivot analysis.\n"
+                "- clarify: asking how a metric is defined or calculated (怎么算/口径是什么/字段含义).\n"
+                "- data_query: standard metric aggregation, ranking, trend, or detail lookup.\n"
+                "- unsupported: non-analytical or out-of-scope requests."
             )
             user_prompt = json.dumps(
                 {
@@ -92,7 +100,13 @@ class IntentAgent:
                     user_prompt=user_prompt,
                     tier="fast",
                 )
-                parsed = dict(res.get("parsed") or {})
+                raw_parsed = dict(res.get("parsed") or {})
+                allowed_keys = set(IntentPacket.model_fields.keys())
+                parsed = {k: v for k, v in raw_parsed.items() if k in allowed_keys}
+                raw_intent = str(parsed.get("intent_type") or "data_query").strip().lower()
+                if raw_intent == "clarification":
+                    raw_intent = "clarify"
+                parsed["intent_type"] = raw_intent
                 parsed["used_fallback"] = False
                 packet = IntentPacket.model_validate(parsed)
                 usage = res.get("usage")

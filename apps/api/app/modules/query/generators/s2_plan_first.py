@@ -128,7 +128,7 @@ class S2PlanFirstGenerator:
         evidence_notes: Optional[List[Dict[str, Any]]] = None,
     ) -> SQLCandidate:
         system_prompt = (
-            "You are DataPilot's Plan-First SQL compiler for JOIN, CTE, subquery, and window queries.\n"
+            f"You are DataPilot's Plan-First {context.dialect} SQL compiler for JOIN, CTE, subquery, and window queries.\n"
             "Output ONLY valid JSON: "
             '{"construction_plan": {"summary": "...", "join_path": [], "uses_cte": false, '
             '"uses_window": false, "output_grain": "...", "steps": '
@@ -137,10 +137,11 @@ class S2PlanFirstGenerator:
             "Rules:\n"
             "1. Only use authorized tables, allowed columns, and approved relations in trusted_schema.\n"
             "2. Preserve join grain (pre-aggregate child tables in CTEs before joining 1:N to avoid fanout).\n"
-            "3. Emit a single read-only SELECT or WITH CTE statement only."
+            f"3. Emit a single valid {context.dialect} read-only SELECT or WITH CTE statement only."
         )
         user_payload: Dict[str, Any] = {
             "question": question,
+            "sql_dialect": context.dialect,
             "resolved_plan": plan.model_dump(mode="json"),
             "trusted_schema": context.llm_context_payload,
         }

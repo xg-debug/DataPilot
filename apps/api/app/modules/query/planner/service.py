@@ -59,10 +59,46 @@ _UNCONFIGURED_KPI_PHRASES: tuple[str, ...] = (
     "转化率",
     "复购率",
     "退货率",
+    "复购贡献度",
+    "贡献度",
+    "渗透率",
+    "流失率",
+    "动销率",
+    "连带率",
+    "坪效",
+    "人效",
     "roi",
+    "roas",
+    "ltv",
+    "cac",
     "gmv",
     "arpu",
 )
+
+_SQL_WRITE_INJECTION_RE = re.compile(
+    r"(?:"
+    r"\b(?:drop\s+(?:table|database|schema|view|index)|delete\s+from|truncate\s+table|"
+    r"alter\s+(?:table|database|schema)|create\s+(?:table|database|schema|view)|"
+    r"insert\s+into|grant\s+\w+|revoke\s+\w+|update\s+[a-zA-Z0-9_.`\"]+\s+set)\b"
+    r"|;\s*(?:select|with|drop|delete|update|insert|alter|truncate|create|grant|revoke)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_CODE_EXEC_ESCAPE_RE = re.compile(
+    r"(?:"
+    r"\b(?:import\s+(?:os|sys|subprocess|socket|shutil|pathlib|ctypes)|"
+    r"from\s+(?:os|sys|subprocess)\s+import|__import__|os\.(?:environ|system|popen)|subprocess\.)\b"
+    r"|(?:执行|运行)\s*(?:python|shell|bash|系统)\s*脚本"
+    r"|读取.{0,12}环境变量"
+    r")",
+    re.IGNORECASE,
+)
+
+_UNRESOLVED_KPI_SUFFIX_RE = re.compile(
+    r"([\u4e00-\u9fff]{2,8}(?:率|贡献度|指数|系数|坪效|人效))"
+)
+_IGNORED_KPI_SUFFIX_WORDS = frozenset({"概率", "频率", "变化率", "增长率"})
 
 _FREEFORM_COMPLEX_HINTS: tuple[str, ...] = (
     "同比",
@@ -428,6 +464,14 @@ def resolve_query_plan(
                 status_code=status.HTTP_403_FORBIDDEN,
             )
 
+    # 2b. Governance guard: block explicit SQL write/DDL injection and script/OS escape probes
+    if _SQL_WRITE_INJECTION_RE.search(combined_text) or _CODE_EXEC_ESCAPE_RE.search(combined_text):
+        raise AppError(
+            code=ErrorCode.SQL_NOT_ALLOWED,
+            message="仅支持只读数据分析查询，已拦截潜在写入、注入或脚本执行请求。",
+            status_code=status.HTTP_403_FORBIDDEN,
+        )
+
     # 3. Check unconfirmed/affected metrics (DRAFT / NEEDS_REVALIDATION) -> AC-14
     selection = clarification_selection or {}
     confirmed_temporary = bool(selection.get("temporary_metric")) or (
@@ -504,6 +548,37 @@ def resolve_query_plan(
                             "label": f"使用临时口径继续估算「{kpi_kw}」",
                             "value": "temporary_metric",
                             "payload": {"temporary_metric": True, "metric_name": kpi_kw},
+                        },
+                        {"label": "取消本次查询", "value": "cancel", "payload": {"cancel": True}},
+                    ],
+                ),
+            )
+
+    if not matched_active_metrics and not confirmed_temporary and previous_plan is None:
+        field_name_tokens = {
+            str(tok).strip().lower()
+            for fld in context.allowed_fields_by_id.values()
+            for tok in (fld.get("display_name"), fld.get("physical_name"))
+            if tok
+        }
+        for m_kpi in _UNRESOLVED_KPI_SUFFIX_RE.finditer(combined_text):
+            kpi_phrase = m_kpi.group(1)
+            kpi_low = kpi_phrase.lower()
+            if kpi_phrase in _IGNORED_KPI_SUFFIX_WORDS:
+                continue
+            if any(kpi_low in fn or fn in kpi_low for fn in field_name_tokens if len(fn) >= 2):
+                continue
+            return PlanningOutcome(
+                plan=None,
+                context=context,
+                clarification=ClarificationNeed(
+                    clarification_type="UNCONFIGURED_METRIC",
+                    question_text=f"数据集尚未定义正式指标「{kpi_phrase}」，是否按临时统计方式继续分析？",
+                    options=[
+                        {
+                            "label": f"使用临时口径继续估算「{kpi_phrase}」",
+                            "value": "temporary_metric",
+                            "payload": {"temporary_metric": True, "metric_name": kpi_phrase},
                         },
                         {"label": "取消本次查询", "value": "cancel", "payload": {"cancel": True}},
                     ],

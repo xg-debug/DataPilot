@@ -59,7 +59,7 @@ class OpenAICompatibleLLMClient:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
-        payload = {
+        payload: Dict[str, Any] = {
             "model": model,
             "temperature": 0.0,
             "messages": [
@@ -67,6 +67,8 @@ class OpenAICompatibleLLMClient:
                 {"role": "user", "content": user_prompt},
             ],
         }
+        if self._settings.llm_enable_thinking is not None:
+            payload["enable_thinking"] = self._settings.llm_enable_thinking
         started = time.perf_counter()
         try:
             with httpx.Client(timeout=self._settings.llm_timeout_seconds) as client:
@@ -120,7 +122,7 @@ class OpenAICompatibleLLMClient:
             tier=tier,
         )
         cleaned = _strip_markdown_fence(content)
-        parsed = json.loads(cleaned)
+        parsed = _loads_json_object(cleaned)
         if not isinstance(parsed, dict):
             raise TypeError("LLM JSON response is not an object.")
         return {"parsed": parsed, "usage": usage}
@@ -139,17 +141,31 @@ class OpenAICompatibleLLMClient:
 
 def _strip_markdown_fence(content: str) -> str:
     cleaned = content.strip()
+    fence_match = re.search(r"```(?:json|sql)?\s*([\s\S]*?)\s*```", cleaned, flags=re.IGNORECASE)
+    if fence_match:
+        return fence_match.group(1).strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json|sql)?\s*", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"\s*```$", "", cleaned)
     return cleaned.strip()
 
 
+def _loads_json_object(cleaned: str) -> Any:
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            return json.loads(cleaned[start : end + 1])
+        raise
+
+
 def _parse_llm_sql_response(content: str) -> Dict[str, Any]:
     cleaned = _strip_markdown_fence(content)
 
     try:
-        parsed = json.loads(cleaned)
+        parsed = _loads_json_object(cleaned)
         if isinstance(parsed, dict) and isinstance(parsed.get("sql"), str):
             out: Dict[str, Any] = {
                 "sql": parsed["sql"].strip(),
@@ -191,16 +207,17 @@ class S1DirectGenerator:
         evidence_notes: Optional[list[Dict[str, Any]]] = None,
     ) -> SQLCandidate:
         system_prompt = (
-            "You are a read-only SQL compiler for DataPilot. "
+            f"You are a read-only {context.dialect} SQL compiler for DataPilot. "
             "Output ONLY valid JSON: {\"sql\": \"SELECT ...\", \"params\": {}}. "
             "Rules:\n"
-            "1. Only emit a single read-only SELECT or WITH CTE statement.\n"
+            f"1. Emit a single valid {context.dialect} read-only SELECT or WITH CTE statement.\n"
             "2. Use ONLY the tables, allowed columns, relations, and metrics in the provided schema.\n"
             "3. Never emit DML, DDL, multiple statements, or system catalog tables.\n"
             "4. Use named parameters like :p_1 when filtering values when appropriate."
         )
         user_payload: Dict[str, Any] = {
             "question": question,
+            "sql_dialect": context.dialect,
             "resolved_plan": plan.model_dump(mode="json"),
             "trusted_schema": context.llm_context_payload,
         }

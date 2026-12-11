@@ -79,20 +79,32 @@ class OpenAICompatibleEmbeddingClient:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
-        payload = {
-            "model": model,
-            "input": items,
-            "dimensions": self._settings.embedding_dimensions,
-        }
+        batch_size = max(1, int(self._settings.embedding_batch_size or 10))
+        vectors: List[List[float]] = []
+        resolved_model = model
+
         with httpx.Client(timeout=self._settings.embedding_timeout_seconds) as client:
-            resp = client.post(url, headers=headers, json=payload)
-        resp.raise_for_status()
-        body = resp.json()
-        data = sorted(body.get("data") or [], key=lambda item: int(item.get("index", 0)))
-        vectors = [[float(v) for v in (item.get("embedding") or [])] for item in data]
+            for start in range(0, len(items), batch_size):
+                chunk = items[start : start + batch_size]
+                payload = {
+                    "model": model,
+                    "input": chunk,
+                    "dimensions": self._settings.embedding_dimensions,
+                }
+                resp = client.post(url, headers=headers, json=payload)
+                resp.raise_for_status()
+                body = resp.json()
+                data = sorted(body.get("data") or [], key=lambda item: int(item.get("index", 0)))
+                chunk_vectors = [[float(v) for v in (item.get("embedding") or [])] for item in data]
+                if len(chunk_vectors) != len(chunk):
+                    raise ValueError("Embedding response count mismatch.")
+                vectors.extend(chunk_vectors)
+                if body.get("model"):
+                    resolved_model = str(body["model"])
+
         if len(vectors) != len(items):
             raise ValueError("Embedding response count mismatch.")
-        return vectors, str(body.get("model") or model)
+        return vectors, resolved_model
 
 
 def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:

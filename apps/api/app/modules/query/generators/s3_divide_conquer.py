@@ -137,18 +137,19 @@ class S3DivideConquerGenerator:
         evidence_notes: Optional[List[Dict[str, Any]]] = None,
     ) -> SQLCandidate:
         system_prompt = (
-            "You are DataPilot's Divide-and-Conquer SQL synthesizer for multi-stage, cohort, and period-comparison queries.\n"
+            f"You are DataPilot's Divide-and-Conquer {context.dialect} SQL synthesizer for multi-stage, cohort, and period-comparison queries.\n"
             "Output ONLY valid JSON: "
             '{"subtask_dag": {"summary": "...", "final_grain": "...", "combination_strategy": "cte_pipeline", '
             '"nodes": [{"subtask_id": "t1", "description": "...", "depends_on": [], "output_grain": "...", "cte_name": "cte_1"}]}, '
             '"sql": "WITH ... SELECT ...", "params": {}}.\n'
             "Rules:\n"
-            "1. Synthesize all subtasks into ONE read-only CTE/subquery SQL preserving final_grain.\n"
+            f"1. Synthesize all subtasks into ONE valid {context.dialect} read-only CTE/subquery SQL preserving final_grain.\n"
             "2. Use ONLY authorized tables, allowed columns, and approved relations.\n"
             "3. Ensure subtask_dag is acyclic."
         )
         user_payload: Dict[str, Any] = {
             "question": question,
+            "sql_dialect": context.dialect,
             "resolved_plan": plan.model_dump(mode="json"),
             "trusted_schema": context.llm_context_payload,
         }
@@ -179,12 +180,8 @@ class S3DivideConquerGenerator:
         if isinstance(raw_dag, dict):
             try:
                 dag = SubtaskDAG.model_validate(raw_dag)
-            except ValidationError as exc:
-                raise AppError(
-                    code=ErrorCode.SQL_GENERATION_FAILED,
-                    message=f"S3 子任务 DAG 结构校验失败: {exc}",
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                ) from exc
+            except ValidationError:
+                dag = _derive_subtask_dag_from_sql(sql_text, context.dialect)
         else:
             dag = _derive_subtask_dag_from_sql(sql_text, context.dialect)
 

@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import List, Optional
+from typing import Any, List, Optional
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -105,12 +105,21 @@ class Settings(BaseSettings):
     llm_model: str = ""
     llm_fast_model: str = ""
     llm_strong_model: str = ""
+    llm_enable_thinking: Optional[bool] = None
     llm_timeout_seconds: int = 45
     embedding_api_base: str = ""
     embedding_api_key: str = ""
     embedding_model: str = "text-embedding-v3"
     embedding_dimensions: int = 1024
+    embedding_batch_size: int = 10
     embedding_timeout_seconds: int = 30
+
+    @field_validator("llm_enable_thinking", mode="before")
+    @classmethod
+    def _empty_str_to_none(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     # V1.5 Attribution & Sandbox Guardrails (D-16)
     attribution_max_depth: int = 3
