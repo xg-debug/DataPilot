@@ -19,7 +19,7 @@ from app.modules.datasets.schema_diff import (
     apply_schema_sync_and_invalidate,
 )
 from app.modules.identity.mailer import InMemoryMailSender
-from app.modules.query.agents import IntentAgent, Supervisor
+from app.modules.query.chat.service import ChatService, Decision, specialist
 from app.modules.query.evidence.few_shot import retrieve_few_shot_examples
 from app.modules.query.generators.s1_direct import get_llm_client
 from app.modules.query.retrieval.embeddings import LocalHashEmbeddingClient
@@ -96,60 +96,32 @@ def _import_multisheet_sales(client: TestClient, headers: Dict[str, str], name: 
     return resp.json()
 
 
-def test_intent_agent_llm_and_rule_fallback_ac59() -> None:
-    class _FastMockLLM:
-        def complete_json(self, *, system_prompt: str, user_prompt: str, tier: str = "fast") -> Dict[str, Any]:
-            assert tier == "fast"
-            return {
-                "parsed": {
-                    "intent_type": "attribution",
-                    "secondary_intents": [],
-                    "confidence": 0.94,
-                    "metric_hints": ["GMV"],
-                    "dimension_hints": ["渠道"],
-                    "time_window": "yesterday",
-                    "compare_window": "day_before_yesterday",
-                },
-                "usage": {
-                    "tier": "fast",
-                    "model": "qwen-turbo",
-                    "prompt_tokens": 120,
-                    "completion_tokens": 35,
-                    "duration_ms": 18,
-                },
-            }
+def test_chat_decision_and_neutral_fallback_ac59() -> None:
+    from types import SimpleNamespace
 
-    packet, usage = IntentAgent.classify(
-        "昨天 GMV 为什么跌了？",
-        llm_client=_FastMockLLM(),
-        metric_names=["GMV"],
-        dimension_names=["渠道"],
-    )
-    assert packet.intent_type == "attribution"
-    assert packet.used_fallback is False
-    assert usage is not None and usage["model"] == "qwen-turbo"
-    assert Supervisor.route(packet) == "AnalysisAgent"
+    from app.modules.query.agents.harness import ExecutionHarness
 
-    class _BrokenFastLLM:
-        def complete_json(self, *, system_prompt: str, user_prompt: str, tier: str = "fast") -> Dict[str, Any]:
-            raise RuntimeError("DashScope timeout")
+    class Broken:
+        def complete_json(self, **kwargs):
+            raise TimeoutError
 
-    fallback_packet, fallback_usage = IntentAgent.classify(
-        "昨天销售额为什么下降了，环比如何？",
-        llm_client=_BrokenFastLLM(),
-    )
-    assert fallback_packet.used_fallback is True
-    assert fallback_packet.intent_type == "attribution"
-    assert fallback_packet.compare_window == "previous_period"
-    assert fallback_usage is None
-    assert Supervisor.route(fallback_packet) == "AnalysisAgent"
+    class Model:
+        def complete_json(self, **kwargs):
+            return {"parsed": {"action": "query", "tool": "attribution", "metric_hints": ["GMV"]},
+                    "usage": {"tier": "strong", "prompt_tokens": 120}}
 
-    query_packet, _ = IntentAgent.classify("最近7天各渠道订单金额分布", llm_client=None)
-    assert query_packet.intent_type == "deep_analysis"
-
-    plain_packet, _ = IntentAgent.classify("按渠道统计销售额", llm_client=None)
-    assert plain_packet.intent_type == "data_query"
-    assert Supervisor.route(plain_packet) == "QueryAgent"
+    ctx = SimpleNamespace(allowed_fields_by_id={}, llm_context_payload={"tables":[]})
+    harness = ExecutionHarness()
+    for client in (Model(), Broken(), None):
+        packet, _, _ = ChatService(ctx, client, harness, None).decide(
+            "昨天 GMV 为什么跌了？", None, None, None, db=None, attempt_id=None, mysql_runner=None)
+        if isinstance(client, Model):
+            assert packet.intent_type == "attribution" and not packet.used_fallback
+            assert specialist(packet) == "AnalysisAgent"
+            assert harness.model_tier_usage["strong"]["prompt_tokens"] == 120
+        else:
+            assert packet.used_fallback and packet.confidence == 0
+            assert specialist(packet) == "QueryAgent"
 
 
 def test_tiered_model_trace_and_owner_isolation_ac60(
@@ -173,43 +145,14 @@ def test_tiered_model_trace_and_owner_isolation_ac60(
     ).json()["id"]
 
     class _TieredMockLLM:
-        def __init__(self) -> None:
-            self._last_usage: Dict[str, Any] | None = None
-
-        def complete_json(self, *, system_prompt: str, user_prompt: str, tier: str = "fast") -> Dict[str, Any]:
+        def complete_json(self, *, system_prompt, user_prompt, tier):
+            assert tier == "strong"
             return {
-                "parsed": {
-                    "intent_type": "data_query",
-                    "confidence": 0.91,
-                    "metric_hints": ["amount"],
-                    "dimension_hints": ["channel"],
-                },
-                "usage": {
-                    "tier": "fast",
-                    "model": "qwen-turbo",
-                    "prompt_tokens": 90,
-                    "completion_tokens": 22,
-                    "duration_ms": 14,
-                },
+                "parsed": {"action": "query", "expected_shape": "grouped",
+                           "sql": f"SELECT channel, SUM(amount) AS total_amount FROM {phys_tbl} GROUP BY channel"},
+                "usage": {"tier": tier, "model": "qwen-plus", "prompt_tokens": 310,
+                          "completion_tokens": 45, "duration_ms": 64},
             }
-
-        def generate_sql_candidate(self, *, system_prompt: str, user_prompt: str) -> Dict[str, Any]:
-            self._last_usage = {
-                "tier": "strong",
-                "model": "qwen-plus",
-                "prompt_tokens": 310,
-                "completion_tokens": 45,
-                "duration_ms": 64,
-            }
-            return {
-                "sql": f"SELECT channel, SUM(amount) AS total_amount FROM {phys_tbl} GROUP BY channel",
-                "params": {},
-            }
-
-        def pop_last_usage(self) -> Dict[str, Any] | None:
-            u = self._last_usage
-            self._last_usage = None
-            return u
 
     app.dependency_overrides[get_llm_client] = lambda: _TieredMockLLM()
     try:
@@ -241,8 +184,7 @@ def test_tiered_model_trace_and_owner_isolation_ac60(
     assert trace_resp.status_code == 200
     trace = trace_resp.json()
     assert trace["routed_agent"] == "QueryAgent"
-    assert trace["model_tier_usage"]["fast"]["model"] == "qwen-turbo"
-    assert trace["model_tier_usage"]["fast"]["prompt_tokens"] == 90
+    assert trace["model_tier_usage"]["fast"]["calls"] == 0
     assert trace["model_tier_usage"]["strong"]["model"] == "qwen-plus"
     assert trace["model_tier_usage"]["strong"]["calls"] == 1
     assert trace["retrieved_evidence"]["total_tables"] == 3
@@ -556,6 +498,20 @@ def test_staging_sql_flywheel_human_confirmation_gate_ac63(
         json={"dataset_id": ds_id, "title": "Staging飞轮"},
     ).json()["id"]
 
+    # Without the field mapping, the offline planner used to return the grand total.
+    ambiguous = client.post("/api/v1/query/stream", headers=headers, json={
+        "session_id": sess_id, "dataset_id": ds_id, "question": "按渠道统计总消费",
+        "client_request_id": uuid.uuid4().hex,
+    })
+    events = _parse_sse_events(ambiguous.text)
+    assert not any(e["event"] == "result" for e in events)
+    assert next(e["data"]["answer"] for e in events if e["event"] == "answer")["needs_tables"]
+    mapping = client.patch(
+        f"/api/v1/datasets/{ds_id}/fields/{ord_fields['channel']['id']}", headers=headers,
+        json={"display_name": "渠道", "status": "ACTIVE"},
+    )
+    assert mapping.status_code == 200
+
     stream_resp = client.post(
         "/api/v1/query/stream",
         headers=headers,
@@ -720,28 +676,10 @@ def test_live_llm_json_tolerance_dialect_and_intent_normalization(monkeypatch) -
     from app.modules.query.planner.service import PlannerContext
     from app.modules.query.schemas import ResolvedQueryPlan
 
-    class _TolerantFastLLM:
-        def complete_json(self, *, system_prompt: str, user_prompt: str, tier: str = "fast") -> Dict[str, Any]:
-            assert "attribution" in system_prompt and "deep_analysis" in system_prompt
-            return {
-                "parsed": {
-                    "intent_type": "clarification",
-                    "confidence": 0.9,
-                    "reasoning": "extra explanation field from LLM",
-                },
-                "usage": {
-                    "tier": "fast",
-                    "model": "qwen3.5-flash",
-                    "prompt_tokens": 110,
-                    "completion_tokens": 25,
-                    "duration_ms": 120,
-                },
-            }
-
-    packet, usage = IntentAgent.classify("净毛利口径是什么？", llm_client=_TolerantFastLLM())
-    assert packet.intent_type == "clarify"
-    assert packet.used_fallback is False
-    assert usage is not None and usage["prompt_tokens"] == 110
+    decision = Decision.model_validate({"action": "clarify", "text": "哪一种口径？",
+                                        "reasoning": "ignored"})
+    assert decision.trace().intent_type == "clarify"
+    assert "reasoning" not in decision.model_dump()
 
     def _fake_prose_json_post(self, url, *, headers=None, json=None):
         return httpx.Response(
@@ -808,7 +746,11 @@ def test_live_llm_json_tolerance_dialect_and_intent_normalization(monkeypatch) -
         sql_examples=[],
         llm_context_payload={"tables": []},
     )
-    S1DirectGenerator(_SqlCaptureLLM()).generate(question="test", plan=plan, context=ctx)
+    S1DirectGenerator(_SqlCaptureLLM()).generate(
+        question="只改到11月", plan=plan, context=ctx, prior_questions=("2011年10月德国销售额",),
+        previous_error="字段不明确", previous_sql="SELECT x FROM sales",
+    )
+    assert captured_prompts[-1][1]["prior_questions"] == ["2011年10月德国销售额"]
     assert "sqlite" in captured_prompts[-1][0]
     assert captured_prompts[-1][1]["sql_dialect"] == "sqlite"
 
@@ -881,3 +823,181 @@ def test_input_security_preguard_and_unresolved_composite_kpi_clarification(
     assert ok_resp.status_code == 200
     ok_events = _parse_sse_events(ok_resp.text)
     assert any(e["event"] == "result" for e in ok_events)
+
+
+def test_schema_linking_prunes_llm_context_and_records_sql_strategy(
+    client: TestClient,
+    mail_sender: InMemoryMailSender,
+) -> None:
+    headers = _register_and_login(client, mail_sender, "v15_prune_strategy@example.com")
+    wb = Workbook()
+    ws0 = wb.active
+    ws0.title = "OrdersFact"
+    ws0.append(["order_id", "country_code", "amount"])
+    ws0.append([1, "UK", 250.0])
+    ws0.append([2, "FR", 150.0])
+    for idx in range(1, 8):
+        ws_extra = wb.create_sheet(f"ExtraMart{idx}")
+        ws_extra.append(["id", "metric_val"])
+        ws_extra.append([idx, idx * 10])
+    buf = io.BytesIO()
+    wb.save(buf)
+    wb.close()
+
+    ds = client.post(
+        "/api/v1/datasets/import",
+        headers=headers,
+        data={"name": "宽库剪枝验证"},
+        files={"file": ("wide_8.xlsx", buf.getvalue(), "application/octet-stream")},
+    ).json()
+    ds_id = ds["id"]
+    orders_tbl = next(t for t in ds["tables"] if "OrdersFact" in t["display_name"])
+    phys_name = orders_tbl["physical_name"]
+    if orders_tbl.get("physical_schema") not in (None, "", "main"):
+        phys_name = f'"{orders_tbl["physical_schema"]}"."{phys_name}"'
+
+    captured_table_counts: list[int] = []
+
+    class _SchemaCheckingLLM:
+        def complete_json(self, *, system_prompt, user_prompt, tier):
+            payload = json.loads(user_prompt)
+            captured_table_counts.append(len(payload["trusted_schema"]["tables"]))
+            return {
+                "parsed": {"action":"query", "sql": f"SELECT country_code, SUM(amount) AS total_amt FROM {phys_name} GROUP BY country_code"},
+                "usage":{"tier": tier, "model": "mock-strong", "prompt_tokens": 80, "completion_tokens": 20, "duration_ms": 8},
+            }
+
+    app.dependency_overrides[get_llm_client] = lambda: _SchemaCheckingLLM()
+    try:
+        sess_id = client.post(
+            "/api/v1/sessions",
+            headers=headers,
+            json={"dataset_id": ds_id, "title": "剪枝测试"},
+        ).json()["id"]
+        resp = client.post(
+            "/api/v1/query/stream",
+            headers=headers,
+            json={
+                "session_id": sess_id,
+                "dataset_id": ds_id,
+                "question": "按 country_code 统计 amount 占比",
+                "client_request_id": f"req_{uuid.uuid4().hex}",
+            },
+        )
+        assert resp.status_code == 200
+        events = _parse_sse_events(resp.text)
+        res_ev = next(e["data"] for e in events if e["event"] == "result")
+        trace_ev = next(e["data"] for e in events if e["event"] == "trace.summary")
+        assert res_ev["row_count"] == 2
+        assert captured_table_counts and captured_table_counts[0] < 8
+        for forbidden_tag in ('"S0"', '"S1"', '"S2"', '"S3"', '"strategy"'):
+            assert forbidden_tag not in resp.text
+        evidence = trace_ev["retrieved_evidence"]
+        assert evidence["total_tables"] == 8
+        assert evidence["selected_tables_count"] == captured_table_counts[0]
+        assert evidence["schema_compression_ratio"] > 0.0
+        trace_detail = client.get(f"/api/v1/query/turns/{res_ev['turn_id']}/trace", headers=headers)
+        assert trace_detail.status_code == 200
+        assert trace_detail.json()["sql_strategy"] == "S1"
+    finally:
+        app.dependency_overrides.pop(get_llm_client, None)
+
+
+def test_metric_longest_match_and_ascii_word_boundary_in_planner(
+    client: TestClient,
+    mail_sender: InMemoryMailSender,
+    db_session: Session,
+) -> None:
+    from app.modules.datasets.models import Dataset
+    from app.modules.query.planner.service import resolve_query_plan
+
+    headers = _register_and_login(client, mail_sender, "v15_longest_metric@example.com")
+    wb = Workbook()
+    ws_mart = wb.active
+    ws_mart.title = "MonthlyCountrySales"
+    ws_mart.append(["country", "region", "gmv"])
+    ws_mart.append(["United Kingdom", "UK", 1000.0])
+    ws_hdr = wb.create_sheet("FactOrderHeader")
+    ws_hdr.append(["invoice_no", "country", "invoice_total_gmv"])
+    ws_hdr.append(["INV1", "United Kingdom", 500.0])
+    ws_dim = wb.create_sheet("DimCountry")
+    ws_dim.append(["country", "region"])
+    ws_dim.append(["United Kingdom", "UK"])
+    buf = io.BytesIO()
+    wb.save(buf)
+    wb.close()
+
+    ds = client.post(
+        "/api/v1/datasets/import",
+        headers=headers,
+        data={"name": "指标前缀与词边界验证"},
+        files={"file": ("prefix_test.xlsx", buf.getvalue(), "application/octet-stream")},
+    ).json()
+    ds_id = ds["id"]
+    tbls = {t["display_name"]: t for t in ds["tables"]}
+    hdr_fields = {f["physical_name"]: f for f in tbls["FactOrderHeader"]["fields"]}
+    mart_fields = {f["physical_name"]: f for f in tbls["MonthlyCountrySales"]["fields"]}
+    dim_fields = {f["physical_name"]: f for f in tbls["DimCountry"]["fields"]}
+
+    client.post(
+        f"/api/v1/datasets/{ds_id}/metrics",
+        headers=headers,
+        json={
+            "name": "GMV",
+            "table_id": tbls["MonthlyCountrySales"]["id"],
+            "aggregation": "SUM",
+            "field_id": mart_fields["gmv"]["id"],
+            "status": "ACTIVE",
+        },
+    )
+    client.post(
+        f"/api/v1/datasets/{ds_id}/metrics",
+        headers=headers,
+        json={
+            "name": "订单头GMV",
+            "table_id": tbls["FactOrderHeader"]["id"],
+            "aggregation": "SUM",
+            "field_id": hdr_fields["invoice_total_gmv"]["id"],
+            "status": "ACTIVE",
+        },
+    )
+    client.post(
+        f"/api/v1/datasets/{ds_id}/relations",
+        headers=headers,
+        json={
+            "left_table_id": tbls["FactOrderHeader"]["id"],
+            "right_table_id": tbls["DimCountry"]["id"],
+            "join_keys": [
+                {
+                    "left_field_id": hdr_fields["country"]["id"],
+                    "right_field_id": dim_fields["country"]["id"],
+                }
+            ],
+            "cardinality": "N:1",
+            "source": "MANUAL",
+            "status": "ACTIVE",
+        },
+    )
+
+    ds_obj = db_session.scalar(select(Dataset).where(Dataset.id == uuid.UUID(ds_id)))
+    assert ds_obj is not None
+    outcome = resolve_query_plan(
+        db_session,
+        dataset=ds_obj,
+        dialect="sqlite",
+        question="关联 FactOrderHeader 和 DimCountry，按 region 统计 订单头GMV",
+    )
+    assert outcome.plan is not None
+    assert [mr.alias for mr in outcome.plan.metric_refs] == ["订单头GMV"]
+    assert outcome.plan.base_table_id == tbls["FactOrderHeader"]["id"]
+    assert [d.alias for d in outcome.plan.dimensions] == ["region"]
+    assert len(outcome.plan.join_relation_ids) == 1
+
+    # Underscore-prefixed physical column like line_gmv must not trigger false 'gmv' clarification
+    ws_hdr_no_clar = resolve_query_plan(
+        db_session,
+        dataset=ds_obj,
+        dialect="sqlite",
+        question="统计 FactOrderHeader 的 invoice_total_gmv",
+    )
+    assert ws_hdr_no_clar.clarification is None

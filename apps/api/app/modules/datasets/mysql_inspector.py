@@ -14,6 +14,11 @@ from app.core.config import Settings, get_settings
 from app.core.errors import AppError, ErrorCode
 
 _HOST_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]]+$")
+_DOCKER_HOST = "host.docker.internal"
+_LOCAL_ALIASES = {"localhost", "127.0.0.1", "::1", "[::1]", _DOCKER_HOST}
+_PRIVATE_V4 = tuple(ipaddress.ip_network(cidr) for cidr in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+))
 
 
 @dataclass(frozen=True)
@@ -30,6 +35,7 @@ class IntrospectedForeignKey:
     left_column: str
     right_table: str
     right_column: str
+    constraint_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -71,11 +77,11 @@ class MySQLInspector(Protocol):
 def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, allow_private: bool) -> bool:
     if ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast or ip_obj.is_reserved:
         return True
-    return bool(not allow_private and (ip_obj.is_loopback or ip_obj.is_private))
+    return not ip_obj.is_global and not (allow_private and ip_obj.is_private)
 
 
-def validate_mysql_target(host: str, port: int, settings: Optional[Settings] = None) -> None:
-    """Enforce port allowlist and SSRF protection against metadata/private/loopback targets."""
+def validate_mysql_target(host: str, port: int, settings: Optional[Settings] = None) -> str:
+    """Return the validated IP to connect to, without a second DNS lookup."""
     cfg = settings or get_settings()
     clean_host = host.strip()
     if not clean_host or len(clean_host) > 255 or not _HOST_RE.match(clean_host):
@@ -93,7 +99,13 @@ def validate_mysql_target(host: str, port: int, settings: Optional[Settings] = N
             details={"allowed_ports": sorted(cfg.mysql_allowed_ports)},
         )
 
-    unbracketed = clean_host.strip("[]")
+    docker_host = (
+        cfg.app_env.lower() == "development"
+        and cfg.mysql_docker_host_port > 0
+        and port == cfg.mysql_docker_host_port
+        and clean_host.lower() in _LOCAL_ALIASES
+    )
+    unbracketed = _DOCKER_HOST if docker_host else clean_host.strip("[]")
     if unbracketed.lower() in {"localhost", "localhost.localdomain"} and not cfg.mysql_allow_private_networks:
         raise AppError(
             code=ErrorCode.SSRF_BLOCKED,
@@ -106,7 +118,10 @@ def validate_mysql_target(host: str, port: int, settings: Optional[Settings] = N
         resolved_ips.append(ipaddress.ip_address(unbracketed))
     except ValueError:
         try:
-            infos = socket.getaddrinfo(unbracketed, port, type=socket.SOCK_STREAM)
+            infos = socket.getaddrinfo(
+                unbracketed, port, family=socket.AF_INET if docker_host else socket.AF_UNSPEC,
+                type=socket.SOCK_STREAM,
+            )
         except OSError as exc:
             raise AppError(
                 code=ErrorCode.DATASOURCE_CONNECTION_FAILED,
@@ -117,13 +132,38 @@ def validate_mysql_target(host: str, port: int, settings: Optional[Settings] = N
             ip_str = info[4][0].split("%", 1)[0]
             resolved_ips.append(ipaddress.ip_address(ip_str))
 
+    if not resolved_ips:
+        raise AppError(
+            code=ErrorCode.DATASOURCE_CONNECTION_FAILED,
+            message="无法解析目标 MySQL 主机地址。",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
     for ip_obj in resolved_ips:
-        if _is_blocked_ip(ip_obj, allow_private=cfg.mysql_allow_private_networks):
+        if docker_host:
+            blocked = not any(ip_obj in network for network in _PRIVATE_V4)
+        else:
+            blocked = _is_blocked_ip(ip_obj, allow_private=cfg.mysql_allow_private_networks)
+        if blocked:
+            hint = ""
+            if cfg.app_env.lower() == "development" and cfg.mysql_docker_host_port:
+                hint = f"如需连接本机数据库，请填写 localhost，端口 {cfg.mysql_docker_host_port}。"
             raise AppError(
                 code=ErrorCode.SSRF_BLOCKED,
-                message="目标地址命中 SSRF 安全拦截策略（禁止访问内网或云元数据地址）。",
+                message=f"安全策略禁止连接该地址。{hint}",
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
+    return str(resolved_ips[0])
+
+
+def foreign_key_groups(table: IntrospectedTable) -> list[list[IntrospectedForeignKey]]:
+    """Preserve complete composite constraints and parallel paths between two tables."""
+    grouped: dict[tuple[str, str, int], list[IntrospectedForeignKey]] = {}
+    for index, key in enumerate(table.foreign_keys):
+        if table.physical_name == key.right_table:
+            continue
+        group = (key.right_table, key.constraint_name, -1 if key.constraint_name else index)
+        grouped.setdefault(group, []).append(key)
+    return list(grouped.values())
 
 
 def serialize_introspected_table(table: IntrospectedTable) -> Dict[str, Any]:
@@ -134,6 +174,14 @@ def serialize_introspected_table(table: IntrospectedTable) -> Dict[str, Any]:
         "row_estimate": table.row_estimate,
         "comment": table.comment,
         "column_count": len(table.columns),
+        "foreign_keys": [
+            {
+                "target_table": keys[0].right_table,
+                "columns": [key.left_column for key in keys],
+                "target_columns": [key.right_column for key in keys],
+            }
+            for keys in foreign_key_groups(table)
+        ],
         "columns": [
             {
                 "name": col.physical_name,
@@ -160,10 +208,10 @@ class PyMySQLInspector:
         password: str,
     ) -> pymysql.Connection:
         cfg = get_settings()
-        validate_mysql_target(host, port, cfg)
+        target_ip = validate_mysql_target(host, port, cfg)
         try:
             return pymysql.connect(
-                host=host.strip(),
+                host=target_ip,
                 port=port,
                 user=username,
                 password=password,
@@ -265,9 +313,11 @@ class PyMySQLInspector:
 
                 cur.execute(
                     """
-                    SELECT TABLE_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
+                    SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
                     FROM information_schema.KEY_COLUMN_USAGE
-                    WHERE TABLE_SCHEMA = %s AND REFERENCED_TABLE_NAME IS NOT NULL
+                    WHERE TABLE_SCHEMA = %s AND REFERENCED_TABLE_SCHEMA = TABLE_SCHEMA
+                      AND REFERENCED_TABLE_NAME IS NOT NULL
+                    ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION
                     """,
                     (database,),
                 )
@@ -287,10 +337,14 @@ class PyMySQLInspector:
                 )
 
             fks_by_table: Dict[str, List[IntrospectedForeignKey]] = {}
+            visible = {str(row["TABLE_NAME"]) for row in table_rows}
             for r in fk_rows:
+                if str(r["REFERENCED_TABLE_NAME"]) not in visible:
+                    continue
                 tname = str(r["TABLE_NAME"])
                 fks_by_table.setdefault(tname, []).append(
                     IntrospectedForeignKey(
+                        constraint_name=str(r["CONSTRAINT_NAME"]),
                         left_column=str(r["COLUMN_NAME"]),
                         right_table=str(r["REFERENCED_TABLE_NAME"]),
                         right_column=str(r["REFERENCED_COLUMN_NAME"]),

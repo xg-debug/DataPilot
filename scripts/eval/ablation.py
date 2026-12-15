@@ -66,6 +66,10 @@ CANONICAL_PROFILE_ORDER: Sequence[str] = (
 )
 
 
+QUALITY_LABELS = {"first_pass_pct": "首次结果", "final_pass_pct": "最终结果",
+                  "answer_pass_pct": "完整回答", "text_consistency_pct": "文字一致"}
+
+
 def compare_reports(old: EvalRunReport, new: EvalRunReport) -> dict[str, Any]:
     """Compute quantitative deltas between two evaluation runs (AC-68 --compare)."""
     dim_deltas = {
@@ -83,10 +87,9 @@ def compare_reports(old: EvalRunReport, new: EvalRunReport) -> dict[str, Any]:
         orr = old_by_id.get(nr.case_id)
         if orr is None:
             continue
-        delta = round(nr.weighted_score - orr.weighted_score, 2)
         if orr.passed and not nr.passed:
             regressions.append({"case_id": nr.case_id, "old_score": orr.weighted_score, "new_score": nr.weighted_score})
-        elif not orr.passed and nr.passed or delta >= 15.0:
+        elif not orr.passed and nr.passed:
             improvements.append({"case_id": nr.case_id, "old_score": orr.weighted_score, "new_score": nr.weighted_score})
 
     old_tokens = old.total_fast_tokens + old.total_strong_tokens
@@ -109,6 +112,8 @@ def compare_reports(old: EvalRunReport, new: EvalRunReport) -> dict[str, Any]:
 
 def render_compare_markdown(old: EvalRunReport, new: EvalRunReport) -> str:
     diff = compare_reports(old, new)
+    if old.evaluation_version != new.evaluation_version or {r.case_id for r in old.results} != {r.case_id for r in new.results}:
+        return "# DataPilot 评测版本对比报告\n\n评测口径或题目不同，请使用相同版本及题库重跑后比较。\n"
     lines = [
         f"# DataPilot 评测版本对比报告（`{old.profile}` -> `{new.profile}`）",
         "",
@@ -119,13 +124,14 @@ def render_compare_markdown(old: EvalRunReport, new: EvalRunReport) -> str:
         "",
         "| 指标 | 旧版本 (`" + old.profile + "`) | 新版本 (`" + new.profile + "`) | 变化 |",
         "|---|---|---|---|",
-        f"| 综合 6D 均分 | {old.avg_weighted_score:.2f} | {new.avg_weighted_score:.2f} | {diff['score_delta']:+.2f} |",
+        *[f"| {label} | {old.query_metrics[k]}% | {new.query_metrics[k]}% | {new.query_metrics[k]-old.query_metrics[k]:+.2f} 个百分点 |"
+          for k, label in QUALITY_LABELS.items() if k in old.query_metrics and k in new.query_metrics],
         f"| 用例通过率 | {old.pass_rate:.1f}% | {new.pass_rate:.1f}% | {diff['pass_rate_delta']:+.1f}% |",
         f"| P50 延迟 (ms) | {old.p50_duration_ms} | {new.p50_duration_ms} | {diff['p50_duration_delta_ms']:+d} |",
         f"| P95 延迟 (ms) | {old.p95_duration_ms} | {new.p95_duration_ms} | {diff['p95_duration_delta_ms']:+d} |",
         f"| 总 Token 消耗 (Fast/Strong) | {old.total_fast_tokens}/{old.total_strong_tokens} | {new.total_fast_tokens}/{new.total_strong_tokens} | {diff['token_delta']:+d} |",
         "",
-        "## 2. 六维明细变化",
+        "## 2. 六维诊断（仅供排查）",
         "",
         "| 维度 | 旧版本 | 新版本 | 变化 |",
         "|---|---|---|---|",
@@ -162,18 +168,17 @@ def render_ablation_matrix_markdown(reports: Sequence[EvalRunReport]) -> str:
         f"- 数据来源：{reports[0].dataset_source if reports else 'N/A'}",
         f"- 每组评测样本数：{reports[0].total_cases if reports else 0}",
         "",
-        "| 实验组 | 6D 均分 | 通过率 | D1 因子 | D2 诊断树 | D3 工具 | D5 SQL | D6 忠实度 | P50 (ms) | Fast/Strong Tokens |",
+        "| 实验组 | 通过数 | 首次结果 | 最终结果 | 完整回答 | 文字一致 | 多表通过 | 安全拦截 | P50 (ms) | 总 Token |",
         "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for rep in reports:
         label = ABLATION_PROFILES[rep.profile].label if rep.profile in ABLATION_PROFILES else rep.profile
-        d = rep.avg_dimensions
-        lines.append(
-            f"| {label} | {rep.avg_weighted_score:.2f} | {rep.pass_rate:.1f}% | "
-            f"{d.get('D1', 0.0):.1f} | {d.get('D2', 0.0):.1f} | {d.get('D3', 0.0):.1f} | "
-            f"{d.get('D5', 0.0):.1f} | {d.get('D6', 0.0):.1f} | {rep.p50_duration_ms} | "
-            f"{rep.total_fast_tokens}/{rep.total_strong_tokens} |"
-        )
+        values = [f"{rep.query_metrics[k]}%" if k in rep.query_metrics else "—" for k in QUALITY_LABELS]
+        for key in ("multi_table", "security_boundary"):
+            group = rep.breakdown.get(key)
+            values.append(f"{group['passed']}/{group['total']}" if group else "—")
+        lines.append(f"| {label} | {rep.passed_cases}/{rep.total_cases} | " + " | ".join(values)
+                     + f" | {rep.p50_duration_ms} | {rep.total_fast_tokens + rep.total_strong_tokens} |")
     lines.extend(
         [
             "",

@@ -90,7 +90,7 @@ const DiagnosisNodeRow: React.FC<DiagnosisNodeRowProps> = ({ node, depth }) => {
             >
               {NODE_TYPE_LABEL[node.node_type] ?? '分析节点'}
             </span>
-            {node.is_primary_driver && (
+            {node.node_type !== 'metric' && node.is_primary_driver && node.contribution_pct > 0 && (
               <span
                 style={{
                   fontSize: 11,
@@ -102,7 +102,7 @@ const DiagnosisNodeRow: React.FC<DiagnosisNodeRowProps> = ({ node, depth }) => {
                   padding: '1px 6px',
                 }}
               >
-                核心主因
+                主要贡献项
               </span>
             )}
           </Space>
@@ -132,12 +132,12 @@ const DiagnosisNodeRow: React.FC<DiagnosisNodeRowProps> = ({ node, depth }) => {
                     style={{
                       width: `${contribAbs}%`,
                       height: '100%',
-                      background: node.is_primary_driver ? '#2563EB' : '#64748B',
+                      background: node.contribution_pct < 0 ? '#B45309' : node.is_primary_driver ? '#2563EB' : '#64748B',
                     }}
                   />
                 </div>
                 <Text style={{ fontSize: 12, color: '#4B5563' }}>
-                  贡献 {Math.abs(node.contribution_pct || 0).toFixed(1)}%
+                  {node.contribution_pct < 0 ? '抵消' : '贡献'} {Math.abs(node.contribution_pct || 0).toFixed(1)}%
                 </Text>
               </div>
             )}
@@ -235,11 +235,11 @@ export const DiagnosisTreeCard: React.FC<DiagnosisTreeCardProps> = ({ tree }) =>
               padding: '1px 8px',
             }}
           >
-            {tree.base_period} 对比 {tree.curr_period}
+            基期 {tree.base_period} → 本期 {tree.curr_period}
           </span>
         </Space>
         <Text style={{ fontSize: 12, color: '#6B7280' }}>
-          下钻深度 {tree.max_depth_reached} 层 · 验证查询 {tree.sql_count} 次
+          各层占比按对应指标的净变化计算
         </Text>
       </div>
 

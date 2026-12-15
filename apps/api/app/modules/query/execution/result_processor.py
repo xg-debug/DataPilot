@@ -19,6 +19,16 @@ def _normalize_cell(value: Any) -> Any:
     return value
 
 
+def _compact_date(value: Any) -> bool:
+    if not re.fullmatch(r"[0-9]{8}", str(value)):
+        return False
+    try:
+        datetime.strptime(str(value), "%Y%m%d")
+        return True
+    except ValueError:
+        return False
+
+
 def infer_column_schema(
     columns: List[str],
     rows: List[Dict[str, Any]],
@@ -27,6 +37,11 @@ def infer_column_schema(
     schema: List[Dict[str, str]] = []
     for col in columns:
         col_type = "text"
+        if re.search(r"(?:^|_)(?:day|date|dt)$|日期$", col, re.IGNORECASE):
+            sample = [r[col] for r in rows if r.get(col) is not None]
+            if sample and all(_compact_date(v) for v in sample):
+                schema.append({"name": col, "label": col, "type": "date"})
+                continue
         for row in rows[:50]:
             val = row.get(col)
             if val is None:
@@ -61,6 +76,9 @@ def recommend_chart(
     date_cols = [c["name"] for c in schema if c["type"] == "date"]
     text_cols = [c["name"] for c in schema if c["type"] == "text"]
 
+    if len(schema) == 2 and schema[1]["name"] == "record_count" and 1 < len(rows) <= 30:
+        return {"chart_type": "bar", "x_field": schema[0]["name"],
+                "y_fields": ["record_count"], "empty": False}
     if len(rows) == 1 and len(numeric_cols) >= 1 and not date_cols and not text_cols:
         return {
             "chart_type": "kpi",

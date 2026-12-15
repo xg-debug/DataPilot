@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 from typing import Any, Dict, Iterator, List, Optional
 
 from fastapi import status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
+from starlette.background import BackgroundTask
 
 from app.core.config import get_settings
 from app.core.crypto import encrypt_secret
@@ -19,10 +21,12 @@ from app.modules.datasets.service import get_owned_dataset, parse_uuid
 from app.modules.query.agents import (
     AnalysisAgent,
     ExecutionHarness,
-    IntentAgent,
     IntentPacket,
-    Supervisor,
 )
+from app.modules.query.answers import answer, explain, result_answer, visible_answer
+from app.modules.query.chat import service as chat
+from app.modules.query.chat.evidence import calculation_summary, describe
+from app.modules.query.chat.exploration import Exploration
 from app.modules.query.concurrency import QueryConcurrencyManager
 from app.modules.query.evidence.few_shot import retrieve_few_shot_examples
 from app.modules.query.evidence.react_tools import BoundedReActAgent
@@ -34,8 +38,6 @@ from app.modules.query.execution.result_processor import (
 from app.modules.query.execution.sql_guard import validate_sql_candidate
 from app.modules.query.generators.s0_compiler import S0Compiler
 from app.modules.query.generators.s1_direct import LLMClient, S1DirectGenerator
-from app.modules.query.generators.s2_plan_first import S2PlanFirstGenerator
-from app.modules.query.generators.s3_divide_conquer import S3DivideConquerGenerator
 from app.modules.query.models import (
     ExportJob,
     QueryAttempt,
@@ -47,6 +49,7 @@ from app.modules.query.models import (
     QueryTrace,
     QueryTurn,
 )
+from app.modules.query.planner.paths import include_bridges
 from app.modules.query.planner.plan_patch import (
     apply_plan_patch,
     enrich_followup_value_filter,
@@ -55,10 +58,10 @@ from app.modules.query.planner.service import (
     PlanningOutcome,
     build_planner_context,
     resolve_query_plan,
+    validate_question,
 )
 from app.modules.query.retrieval.hybrid_search import hybrid_retrieve
 from app.modules.query.routing.recovery import StrategyName, decide_recovery
-from app.modules.query.routing.router import choose_strategy
 from app.modules.query.schemas import (
     ClarifyRequest,
     QueryStreamRequest,
@@ -70,6 +73,13 @@ from app.modules.query.schemas import (
 
 def _format_sse(event_name: str, payload: Dict[str, Any]) -> str:
     return f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _answer_chunks(turn: QueryTurn) -> Iterator[str]:
+    # Stream only the final display text, never the planner JSON or model reasoning.
+    text = (turn.answer_json or {}).get("text") or ""
+    for offset in range(0, len(text), 16):
+        yield _format_sse("answer.delta", {"turn_id": str(turn.id), "text": text[offset:offset+16]})
 
 
 def _dataset_dialect(db: Session, dataset: Dataset) -> str:
@@ -184,6 +194,7 @@ def get_session_detail(db: Session, *, owner_id: uuid.UUID, session_id: str) -> 
             {
                 "id": str(turn.id),
                 "question": turn.question,
+                "answer": visible_answer(turn, dataset),
                 "parent_turn_id": str(turn.parent_turn_id) if turn.parent_turn_id else None,
                 "status": turn.status,
                 "created_at": turn.created_at.isoformat(),
@@ -279,6 +290,7 @@ def delete_session(
     sess = _get_owned_session(db, owner_id, session_id)
     now = datetime.now(timezone.utc)
     sess.deleted_at = now
+    db.query(QueryTurn).filter_by(session_id=sess.id, owner_id=owner_id).update({"answer_json": None})
 
     active_turns = db.scalars(
         select(QueryTurn).where(
@@ -362,51 +374,6 @@ def _mark_cancelled_records(db: Session, turn: QueryTurn, attempt: QueryAttempt)
     attempt.cancelled_at = now
     attempt.ended_at = now
     db.commit()
-
-
-def _generate_candidate_for_strategy(
-    *,
-    strategy: StrategyName,
-    question: str,
-    plan: ResolvedQueryPlan,
-    context: Any,
-    llm_client: LLMClient,
-    few_shot_examples: List[Dict[str, Any]],
-    evidence_notes: List[Dict[str, Any]],
-    previous_error: Optional[str] = None,
-    previous_sql: Optional[str] = None,
-) -> SQLCandidate:
-    if strategy == "S0":
-        return S0Compiler.compile_sql(plan, context)
-    if strategy == "S2":
-        return S2PlanFirstGenerator(llm_client).generate(
-            question=question,
-            plan=plan,
-            context=context,
-            previous_error=previous_error,
-            previous_sql=previous_sql,
-            few_shot_examples=few_shot_examples,
-            evidence_notes=evidence_notes,
-        )
-    if strategy == "S3":
-        return S3DivideConquerGenerator(llm_client).generate(
-            question=question,
-            plan=plan,
-            context=context,
-            previous_error=previous_error,
-            previous_sql=previous_sql,
-            few_shot_examples=few_shot_examples,
-            evidence_notes=evidence_notes,
-        )
-    return S1DirectGenerator(llm_client).generate(
-        question=question,
-        plan=plan,
-        context=context,
-        previous_error=previous_error,
-        previous_sql=previous_sql,
-        few_shot_examples=few_shot_examples,
-        evidence_notes=evidence_notes,
-    )
 
 
 def _record_llm_strategy_usage(
@@ -504,6 +471,8 @@ def _execute_plan_and_stream(
     routed_agent: str = "QueryAgent",
     attribution_metric: Optional[Dict[str, Any]] = None,
     is_clarify_resume: bool = False,
+    live_updates: bool = False,
+    decision: Optional[chat.Decision] = None,
 ) -> Iterator[str]:
     settings = get_settings()
     active_few_shot = list(few_shot_examples or [])
@@ -514,7 +483,7 @@ def _execute_plan_and_stream(
             {
                 "turn_id": str(turn.id),
                 "attempt_id": str(attempt.id),
-                "stage": "理解问题" if not is_clarify_resume else "应用澄清口径",
+                "stage": "核对指标与分组" if not is_clarify_resume else "应用补充条件",
                 "progress": 20,
             },
         )
@@ -593,7 +562,7 @@ def _execute_plan_and_stream(
             {
                 "turn_id": str(turn.id),
                 "attempt_id": str(attempt.id),
-                "stage": "规划查询口径",
+                "stage": "确认统计范围",
                 "progress": 40,
             },
         )
@@ -605,7 +574,7 @@ def _execute_plan_and_stream(
                 {
                     "turn_id": str(turn.id),
                     "attempt_id": str(attempt.id),
-                    "stage": "执行波动归因下钻",
+                    "stage": "比较两期数据并拆解变化",
                     "progress": 70,
                 },
             )
@@ -614,6 +583,7 @@ def _execute_plan_and_stream(
                     db,
                     context=outcome.context,
                     metric=attribution_metric,
+                    filters=outcome.plan.filters,
                     attempt_id=attempt.id,
                     plan_version_id=plan_version.id,
                     question=turn.question,
@@ -668,6 +638,10 @@ def _execute_plan_and_stream(
                 attempt.status = "SUCCEEDED"
                 attempt.ended_at = now
                 db.add(res_row)
+                turn.answer_json = answer(
+                    dataset, "analysis", diag_tree["summary"], operation="attribution",
+                    comparison=[diag_tree["base_period"], diag_tree["curr_period"]],
+                )
                 trace_summary = _persist_query_trace(
                     db,
                     harness=harness,
@@ -688,6 +662,8 @@ def _execute_plan_and_stream(
                         "progress": 100,
                     },
                 )
+                if live_updates:
+                    yield from _answer_chunks(turn)
                 yield _format_sse(
                     "result",
                     {
@@ -705,6 +681,7 @@ def _execute_plan_and_stream(
                         "plan_version": plan_version.version_no,
                         "is_temporary_metric": plan_version.is_temporary_metric,
                         "basis": [*outcome.basis, f"波动归因结论: {diag_tree['summary']}"],
+                        "answer": turn.answer_json,
                         "diagnosis_tree": diag_tree,
                     },
                 )
@@ -750,7 +727,7 @@ def _execute_plan_and_stream(
             {
                 "turn_id": str(turn.id),
                 "attempt_id": str(attempt.id),
-                "stage": "生成只读SQL",
+                "stage": "准备只读查询",
                 "progress": 60,
             },
         )
@@ -761,13 +738,14 @@ def _execute_plan_and_stream(
         last_error_code = ErrorCode.SQL_GENERATION_FAILED
         last_error_message = "SQL 生成或执行失败。"
         last_sql = candidate.sql if candidate else ""
+        probed = set()
 
         yield _format_sse(
             "stage",
             {
                 "turn_id": str(turn.id),
                 "attempt_id": str(attempt.id),
-                "stage": "安全校验与执行",
+                "stage": "校验并执行查询",
                 "progress": 80,
             },
         )
@@ -785,14 +763,13 @@ def _execute_plan_and_stream(
 
             if candidate is None:
                 try:
-                    candidate = _generate_candidate_for_strategy(
-                        strategy=current_strategy,
+                    candidate = S1DirectGenerator(llm_client).generate(
                         question=turn.question,
                         plan=outcome.plan,
                         context=outcome.context,
-                        llm_client=llm_client,
                         few_shot_examples=active_few_shot,
-                        evidence_notes=active_react.trace.evidence_notes,
+                        evidence_notes=active_react.model_evidence(),
+                        prior_questions=decision._prior_questions if decision else (),
                         previous_error=last_error_message,
                         previous_sql=last_sql,
                     )
@@ -804,6 +781,8 @@ def _execute_plan_and_stream(
                         harness.set_node("sql_guard", "FAILED", exc.code)
                     break
 
+            if harness:
+                harness.retrieved_evidence["repair_round"] = repair_round
             last_sql = candidate.sql
             redacted = redact_sql_for_display(candidate.sql)
             cipher_params = encrypt_secret(
@@ -839,6 +818,8 @@ def _execute_plan_and_stream(
                     candidate.params,
                     outcome.context,
                     max_rows_limit=settings.result_cache_max_rows,
+                    model_query=current_strategy != "S0",
+                    expected_shape=decision.expected_shape if decision else None,
                 )
                 execution_rec.sql_redacted = redact_sql_for_display(guard_res.safe_sql)
                 exec_out = execute_readonly_sql(
@@ -865,6 +846,10 @@ def _execute_plan_and_stream(
                     )
                     return
 
+                if (current_strategy != "S0" and decision and decision.expected_shape == "scalar"
+                        and len(exec_out.rows) > 1):
+                    raise AppError(code=ErrorCode.SQL_GENERATION_FAILED,
+                                   message="要求单个统计值，返回了多行，请核对分组。", status_code=422)
                 final_columns = exec_out.columns
                 final_rows = exec_out.rows
                 sandbox_summary: Optional[Dict[str, Any]] = None
@@ -876,8 +861,17 @@ def _execute_plan_and_stream(
                     and intent.intent_type == "deep_analysis"
                     and exec_out.rows
                 ):
+                    if len(exec_out.rows) >= guard_res.applied_limit:
+                        raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422,
+                                       message="结果已达到查询上限，无法确认统计范围完整。请缩小范围后重试。")
+                    if live_updates:
+                        label = {"pareto": "计算分组占比和集中度", "quantile": "计算中位数和分位数",
+                                 "correlation": "计算相关系数"}.get(decision.statistic if decision else None, "计算专项统计")
+                        yield _format_sse("stage", {"turn_id": str(turn.id), "attempt_id": str(attempt.id),
+                                                    "stage": label, "progress": 88})
                     sandbox_out = AnalysisAgent.run_deep_analysis(
                         question=turn.question,
+                        statistic=decision.statistic if decision else None,
                         columns=exec_out.columns,
                         rows=exec_out.rows,
                         harness=harness or ExecutionHarness(settings),
@@ -905,6 +899,51 @@ def _execute_plan_and_stream(
                 if sandbox_chart_override:
                     processed["chart_recommendation"] = sandbox_chart_override
 
+                analyze = False
+                if sandbox_summary:
+                    result_text = answer(dataset, "analysis", sandbox_summary["summary"], operation=sandbox_summary["analysis_kind"])
+                elif outcome.plan.calculation and current_strategy == "S0":
+                    result_text = answer(
+                        dataset, "calculation",
+                        calculation_summary(outcome.plan, processed["all_rows"], turn.question),
+                        dimensions=[d.alias for d in outcome.plan.dimensions], additive=[],
+                        limited=processed["row_count"] >= guard_res.applied_limit,
+                    )
+                else:
+                    explore = bool(intent and intent.intent_type == "insight" and current_strategy == "S0")
+                    analyze = explore or bool(decision and decision.needs_analysis and not outcome.plan.calculation)
+                    exploration = None
+                    if analyze:
+                        yield _format_sse("stage", {"turn_id": str(turn.id), "attempt_id": str(attempt.id),
+                                                    "stage": "核对数据并分析结果", "progress": 90})
+                    if explore:
+                        exploration = Exploration(
+                            outcome, db=db, attempt_id=attempt.id, mysql_runner=mysql_runner,
+                            version_id=exec_out.version_id, harness=harness,
+                            cancelled=lambda: _is_attempt_cancelled(
+                                db, concurrency=concurrency, turn_id=turn.id, attempt_id=attempt.id),
+                        )
+                    result_text = result_answer(
+                        dataset, outcome, processed, guard_res.applied_limit, current_strategy == "S0",
+                        insight=analyze, exploration=exploration,
+                        question=turn.question, client=llm_client, harness=harness,
+                    )
+                if not sandbox_summary and analyze and _is_attempt_cancelled(
+                    db, concurrency=concurrency, turn_id=turn.id, attempt_id=attempt.id
+                ):
+                    execution_rec.status = "CANCELLED"
+                    _mark_cancelled_records(db, turn, attempt)
+                    yield _format_sse("cancelled", {
+                        "turn_id": str(turn.id), "attempt_id": str(attempt.id), "status": "CANCELLED",
+                    })
+                    return
+
+                if not sandbox_summary:
+                    result_text["evidence"] = describe(
+                        outcome, compiled=current_strategy=="S0", processed=processed, limit=guard_res.applied_limit,
+                        source_table_ids=guard_res.source_table_ids, relation_ids=guard_res.relation_ids,
+                        repairs=repair_round, evidence=harness.retrieved_evidence if harness else {},
+                    )
                 result_id = uuid.uuid4()
                 result_location: Optional[str] = None
                 if processed["full_payload_bytes"] is not None:
@@ -942,11 +981,12 @@ def _execute_plan_and_stream(
                 attempt.status = "SUCCEEDED"
                 attempt.ended_at = now
                 db.add(res_row)
+                turn.answer_json = result_text
                 if harness is not None:
                     harness.set_node("sql_guard", "SUCCEEDED", "guard_validated")
                     harness.set_node("execution", "SUCCEEDED", f"rows={res_row.row_count}")
                     if sandbox_summary is None:
-                        harness.set_node("synthesis", "SUCCEEDED", None)
+                        harness.set_node("synthesis", "SUCCEEDED", "grounded_summary")
                 trace_summary = _persist_query_trace(
                     db,
                     harness=harness,
@@ -983,9 +1023,12 @@ def _execute_plan_and_stream(
                     "plan_version": plan_version.version_no,
                     "is_temporary_metric": plan_version.is_temporary_metric,
                     "basis": outcome.basis,
+                    "answer": turn.answer_json,
                 }
                 if sandbox_summary is not None:
                     result_payload["sandbox_summary"] = sandbox_summary
+                if live_updates:
+                    yield from _answer_chunks(turn)
                 yield _format_sse("result", result_payload)
                 if trace_summary is not None:
                     yield _format_sse("trace.summary", trace_summary)
@@ -1006,7 +1049,7 @@ def _execute_plan_and_stream(
                 last_error_message = exc.message
                 candidate = None
 
-                decision = decide_recovery(
+                recovery = decide_recovery(
                     exc,
                     current_strategy=current_strategy,
                     repair_round=repair_round,
@@ -1014,23 +1057,34 @@ def _execute_plan_and_stream(
                     react_batches_used=active_react.trace.batches_used,
                     max_react_batches=active_react.max_batches,
                 )
-                if not decision.should_retry:
+                if not recovery.should_retry:
                     break
+                yield _format_sse("stage", {"turn_id":str(turn.id),"attempt_id":str(attempt.id),
+                                            "stage":"正在核对字段与统计口径","progress":82})
 
-                if decision.trigger_react and outcome.plan.base_table_id in outcome.context.tables_by_id:
+                if recovery.trigger_react and outcome.plan.base_table_id in outcome.context.tables_by_id:
                     try:
-                        active_react.collect_evidence_batch(
-                            [
-                                {"tool": "get_table_schema", "table": outcome.plan.base_table_id},
-                                {"tool": "get_relation_info", "table": outcome.plan.base_table_id},
-                            ],
-                            db=db,
-                            attempt_id=attempt.id,
-                            mysql_runner=mysql_runner,
-                        )
+                        details = exc.details or {}
+                        source_id = details.get("evidence_table") or next(
+                            (tid for tid, t in outcome.context.tables_by_id.items()
+                             if t.physical_name.casefold() in last_sql.casefold()), outcome.plan.base_table_id)
+                        tool = details.get("evidence_tool", "get_table_schema")
+                        requests = [(tool, "table", source_id)]
+                        if tool == "get_relation_info":
+                            requests.append(("get_table_schema", "table", source_id))
+                        requests.extend(("get_metric_definition", "metric", m.metric_id)
+                                        for m in outcome.plan.metric_refs[:2])
+                        pending = [req for req in requests if req not in probed][:active_react.max_calls_per_batch]
+                        if pending:
+                            active_react.collect_evidence_batch(
+                                [{"tool": kind, key: ref} for kind, key, ref in pending],
+                                db=db, attempt_id=attempt.id, mysql_runner=mysql_runner,
+                            )
+                            probed.update(pending)
+                            harness.retrieved_evidence["repair_batches"] = active_react.trace.batches_used
                     except AppError:
                         pass
-                current_strategy = decision.next_strategy
+                current_strategy = recovery.next_strategy
 
         now = datetime.now(timezone.utc)
         turn.status = "FAILED"
@@ -1065,6 +1119,113 @@ def _execute_plan_and_stream(
         concurrency.release(user_id=owner_id, session_id=sess.id, attempt_id=attempt.id)
 
 
+def _prune_llm_context_payload(
+    outcome: PlanningOutcome,
+    selected_table_ids: List[str],
+) -> tuple[List[str], int, float]:
+    """Prune only LLM-facing schema payload while keeping full sql_guard allowlists intact."""
+    all_table_ids = set(outcome.context.tables_by_id.keys())
+    total_tables = len(all_table_ids)
+    keep_ids = {str(tid) for tid in selected_table_ids if str(tid) in all_table_ids}
+    if not keep_ids:
+        return list(all_table_ids), total_tables, 0.0
+
+    if outcome.plan is not None:
+        if outcome.plan.base_table_id in all_table_ids:
+            keep_ids.add(outcome.plan.base_table_id)
+        for mr in outcome.plan.metric_refs:
+            m = outcome.context.metrics_by_id.get(mr.metric_id) or outcome.context.temporary_metrics.get(
+                mr.metric_id
+            )
+            if m and str(m.get("table_id") or "") in all_table_ids:
+                keep_ids.add(str(m["table_id"]))
+        for dim in outcome.plan.dimensions:
+            fld = outcome.context.allowed_fields_by_id.get(dim.field_id)
+            if fld and str(fld.get("table_id") or "") in all_table_ids:
+                keep_ids.add(str(fld["table_id"]))
+        for flt in outcome.plan.filters:
+            fld = outcome.context.allowed_fields_by_id.get(flt.field_id)
+            if fld and str(fld.get("table_id") or "") in all_table_ids:
+                keep_ids.add(str(fld["table_id"]))
+        if outcome.plan.time_range:
+            fld = outcome.context.allowed_fields_by_id.get(outcome.plan.time_range.field_id)
+            if fld and str(fld.get("table_id") or "") in all_table_ids:
+                keep_ids.add(str(fld["table_id"]))
+        for rel_id in outcome.plan.join_relation_ids:
+            rel = outcome.context.relations_by_id.get(rel_id)
+            if not rel:
+                continue
+            lt = str(rel.get("left_table_id") or "")
+            rt = str(rel.get("right_table_id") or "")
+            if lt in all_table_ids:
+                keep_ids.add(lt)
+            if rt in all_table_ids:
+                keep_ids.add(rt)
+
+    keep_ids = include_bridges(keep_ids, outcome.context.relations_by_id) & all_table_ids
+    effective_count = len(keep_ids)
+    effective_ratio = (
+        round(max(0.0, (total_tables - effective_count) / total_tables), 4)
+        if total_tables > 0
+        else 0.0
+    )
+    if effective_ratio > 0.0:
+        payload = outcome.context.llm_context_payload
+        payload["tables"] = [
+            t for t in (payload.get("tables") or []) if str(t.get("id") or "") in keep_ids
+        ]
+        payload["metrics"] = [
+            m for m in (payload.get("metrics") or []) if str(m.get("table_id") or "") in keep_ids
+        ]
+        payload["table_rules"] = [
+            r for r in (payload.get("table_rules") or []) if str(r.get("table_id") or "") in keep_ids
+        ]
+        payload["relations"] = [
+            r
+            for r in (payload.get("relations") or [])
+            if str(r.get("left_table_id") or "") in keep_ids
+            and str(r.get("right_table_id") or "") in keep_ids
+        ]
+    ordered_keep = [tid for tid in selected_table_ids if tid in keep_ids] + sorted(
+        keep_ids - set(selected_table_ids)
+    )
+    return ordered_keep, effective_count, effective_ratio
+
+
+def _retrieve_for_model(db, owner_id, dataset, turn, dialect, outcome, harness):
+    if harness.retrieved_evidence.get("scope_table_ids"):
+        return
+    evidence = hybrid_retrieve(
+        db, owner_id=owner_id, dataset_id=dataset.id, question=turn.question, dialect=dialect,
+    )
+    tables = list(evidence["selected_table_ids"])
+    harness.example_scores = {
+        str(ex["id"]): float(ex.get("rrf_score") or 0) for ex in evidence["few_shot_examples"]
+    }
+    count = evidence["selected_tables_count"]
+    ratio = evidence["schema_compression_ratio"]
+    if ratio > 0 and tables:
+        # Keep explicitly referenced tables even when retrieval scores favor similar names.
+        for tid, table in outcome.context.tables_by_id.items():
+            if tid not in tables and any(name and name.casefold() in turn.question.casefold()
+                                         for name in (table.display_name, table.logical_name)):
+                tables.append(tid)
+        for mid in evidence["matched_metric_ids"]:
+            metric = outcome.context.metrics_by_id.get(str(mid))
+            if metric and str(metric["table_id"]) not in tables:
+                tables.append(str(metric["table_id"]))
+        tables, count, ratio = _prune_llm_context_payload(outcome, tables)
+    harness.retrieved_evidence = {
+        key: evidence[key] for key in ("total_tables", "matched_metric_ids", "matched_term_ids",
+                                       "matched_rule_ids", "embedding_degraded")
+    }
+    harness.retrieved_evidence.update(
+        selected_table_ids=tables, selected_tables_count=count, schema_compression_ratio=ratio,
+        few_shot_ids=[ex["id"] for ex in evidence["few_shot_examples"]],
+    )
+    harness.set_node("retrieval", "SUCCEEDED", f"compression={ratio}")
+
+
 def _prepare_initial_candidate(
     *,
     db: Session,
@@ -1077,6 +1238,7 @@ def _prepare_initial_candidate(
     harness: Optional[ExecutionHarness] = None,
     skip_initial_sql: bool = False,
     allow_s0_for_sandbox: bool = False,
+    decision: Optional[chat.Decision] = None,
 ) -> tuple[StrategyName, Optional[SQLCandidate], List[Dict[str, Any]]]:
     if skip_initial_sql or outcome.clarification is not None or outcome.plan is None:
         if skip_initial_sql and harness is not None:
@@ -1086,12 +1248,20 @@ def _prepare_initial_candidate(
     s0_ok = S0Compiler.supports(
         outcome.plan, outcome.context, needs_freeform_s1=effective_freeform
     )
-    strategy: StrategyName = choose_strategy(
-        outcome.plan,
-        s0_supported=s0_ok,
-        question=question,
-        context=outcome.context,
-    )
+    if outcome.plan.calculation and not s0_ok:
+        raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422,
+                       message="当前关联可能重复计算，无法安全汇总。请确认指标和表关系。")
+    if decision and decision.action == "query" and not decision.tool and decision.sql.strip():
+        if harness:
+            harness.set_node("plan", "SUCCEEDED", "query")
+        return "S1", SQLCandidate(
+            sql=decision.sql.strip(), params=decision.params, strategy="S1",
+            plan_version=outcome.plan.plan_version, dialect=outcome.context.dialect,
+        ), []
+    if allow_s0_for_sandbox and not s0_ok:
+        raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422,
+                       message="无法确定统计口径，请指定已启用的指标和分组字段。")
+    strategy: StrategyName = "S0" if s0_ok else "S1"
     if harness is not None:
         harness.set_node(
             "plan",
@@ -1101,22 +1271,21 @@ def _prepare_initial_candidate(
     if strategy == "S0":
         return "S0", S0Compiler.compile_sql(outcome.plan, outcome.context), []
 
-    few_shot_examples = retrieve_few_shot_examples(
+    few_shot_examples = [] if harness and harness.retrieved_evidence.get("scope_table_ids") else retrieve_few_shot_examples(
         db,
+        cached_scores=harness.example_scores if harness else None,
         dataset_id=dataset.id,
         dialect=outcome.context.dialect,
         question=question,
         plan=outcome.plan,
         owner_id=owner_id,
     )
-    cand = _generate_candidate_for_strategy(
-        strategy=strategy,
+    cand = S1DirectGenerator(llm_client).generate(
         question=question,
         plan=outcome.plan,
         context=outcome.context,
-        llm_client=llm_client,
         few_shot_examples=few_shot_examples,
-        evidence_notes=react_agent.trace.evidence_notes,
+        evidence_notes=react_agent.model_evidence(),
     )
     _record_llm_strategy_usage(harness, llm_client, strategy)
     return strategy, cand, few_shot_examples
@@ -1170,6 +1339,16 @@ def prepare_and_stream_query(
             .where(QueryPlanVersion.turn_id == existing_turn.id)
             .order_by(QueryPlanVersion.version_no.desc())
         )
+        saved = visible_answer(existing_turn, dataset)
+        if saved and res_row is None:
+            prior_attempt = db.scalar(select(QueryAttempt.id).where(
+                QueryAttempt.turn_id == existing_turn.id, QueryAttempt.owner_id == owner_id,
+                QueryAttempt.status == "SUCCEEDED",
+            ))
+            return StreamingResponse(iter([_format_sse("answer", {
+                "attempt_id": str(prior_attempt),
+                "turn_id": str(existing_turn.id), "answer": saved, "status": "SUCCEEDED",
+            })]), media_type="text/event-stream")
         if res_row is not None:
             def _replay() -> Iterator[str]:
                 yield _format_sse(
@@ -1186,6 +1365,7 @@ def prepare_and_stream_query(
                         "plan_version": plan_row.version_no if plan_row else 1,
                         "is_temporary_metric": plan_row.is_temporary_metric if plan_row else False,
                         "basis": ["命中幂等请求重放结果"],
+                        "answer": saved,
                     },
                 )
 
@@ -1195,9 +1375,17 @@ def prepare_and_stream_query(
     prev_plan: Optional[ResolvedQueryPlan] = None
     prev_turn = db.scalar(
         select(QueryTurn)
-        .where(QueryTurn.session_id == sess.id, QueryTurn.status == "SUCCEEDED")
+        .where(QueryTurn.session_id == sess.id, QueryTurn.status == "SUCCEEDED",
+               QueryTurn.owner_id == owner_id,
+               select(QueryPlanVersion.id).where(QueryPlanVersion.turn_id == QueryTurn.id).exists())
         .order_by(desc(QueryTurn.created_at))
     )
+    if prev_turn is not None:
+        last = db.scalar(select(QueryTrace.retrieved_evidence_json).where(
+            QueryTrace.turn_id == prev_turn.id, QueryTrace.owner_id == owner_id
+        ).order_by(desc(QueryTrace.created_at))) or {}
+        if set(last.get("scope_table_ids", [])) != set(payload.table_ids):
+            prev_turn = None
     if prev_turn is not None:
         prev_plan_row = db.scalar(
             select(QueryPlanVersion)
@@ -1209,6 +1397,7 @@ def prepare_and_stream_query(
 
     turn = QueryTurn(
         session_id=sess.id,
+        created_at=datetime.now(timezone.utc),
         owner_id=owner_id,
         dataset_id=dataset.id,
         question=payload.question.strip(),
@@ -1237,178 +1426,326 @@ def prepare_and_stream_query(
         max_active_per_user=settings.max_active_query_per_user,
     )
 
-    try:
-        dialect = _dataset_dialect(db, dataset)
-        harness = ExecutionHarness(settings)
-        intent: Optional[IntentPacket] = None
-        routed_agent = "QueryAgent"
+    common = {"turn_id": str(turn.id), "attempt_id": str(attempt.id)}
+    session_id, attempt_id = sess.id, attempt.id
 
-        if payload.plan_patch is not None:
-            if prev_plan is None:
-                raise AppError(
-                    code=ErrorCode.VALIDATION_ERROR,
-                    message="当前会话尚未产生可修订的分析计划，请先发起首轮问数。",
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+    def prepare() -> Iterator[str]:
+        nonlocal prev_turn, prev_plan
+        try:
+            dialect = _dataset_dialect(db, dataset)
+            harness = ExecutionHarness(settings)
+            intent: Optional[IntentPacket] = None
+            routed_agent = "QueryAgent"
+
+            decision = None
+            if payload.table_ids:
+                harness.retrieved_evidence["scope_table_ids"] = payload.table_ids
+                harness.retrieved_evidence["selected_table_ids"] = payload.table_ids
+                harness.retrieved_evidence["selected_tables_count"] = len(set(payload.table_ids))
+            if payload.plan_patch is not None:
+                if prev_plan is None:
+                    raise AppError(
+                        code=ErrorCode.VALIDATION_ERROR,
+                        message="当前会话尚未产生可修订的分析计划，请先发起首轮问数。",
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    )
+                ctx = build_planner_context(db, dataset, dialect, payload.table_ids)
+                intent = IntentPacket(intent_type="data_query")
+                routed_agent = chat.specialist(intent)
+                harness.set_node("intent", "SUCCEEDED", f"patch:{intent.intent_type}")
+                patched_plan, patch_basis = apply_plan_patch(
+                    base_plan=prev_plan,
+                    patch=payload.plan_patch,
+                    context=ctx,
+                    latest_version=prev_plan.plan_version,
                 )
-            ctx = build_planner_context(db, dataset, dialect)
-            intent = IntentAgent.classify_with_rules(
-                turn.question,
-                metric_names=[str(m["name"]) for m in ctx.metrics_by_id.values()],
-                dimension_names=[str(f["display_name"]) for f in ctx.allowed_fields_by_id.values()],
-            )
-            routed_agent = Supervisor.route(intent)
-            harness.set_node("intent", "SUCCEEDED", f"patch:{intent.intent_type}")
-            patched_plan, patch_basis = apply_plan_patch(
-                base_plan=prev_plan,
-                patch=payload.plan_patch,
-                context=ctx,
-                latest_version=prev_plan.plan_version,
-            )
-            outcome = PlanningOutcome(
-                plan=patched_plan,
-                context=ctx,
-                clarification=None,
-                needs_freeform_s1=False,
-                basis=patch_basis,
-            )
-            react_agent = BoundedReActAgent(outcome.context)
-        else:
-            outcome = resolve_query_plan(
-                db,
-                dataset=dataset,
-                dialect=dialect,
-                question=turn.question,
-                previous_plan=prev_plan,
-            )
-            intent, intent_usage = IntentAgent.classify(
-                turn.question,
-                llm_client=llm_client,
-                metric_names=[str(m["name"]) for m in outcome.context.metrics_by_id.values()],
-                dimension_names=[
-                    str(f["display_name"]) for f in outcome.context.allowed_fields_by_id.values()
-                ],
-            )
-            harness.record_model_usage(intent_usage)
-            routed_agent = Supervisor.route(intent)
-            harness.set_node("intent", "SUCCEEDED", intent.intent_type)
+                outcome = PlanningOutcome(
+                    plan=patched_plan,
+                    context=ctx,
+                    clarification=None,
+                    needs_freeform_s1=False,
+                    basis=patch_basis,
+                )
+                react_agent = BoundedReActAgent(outcome.context)
+            else:
+                ctx = build_planner_context(db, dataset, dialect, payload.table_ids)
+                validate_question(ctx, turn.question)
+                if prev_plan and (
+                    prev_plan.schema_revision != dataset.schema_revision
+                    or prev_plan.semantic_revision != dataset.semantic_revision
+                ):
+                    prev_plan = prev_turn = None
+                previous = visible_answer(prev_turn, dataset) if prev_turn else None
+                if previous and previous.get("kind") != "stale" and prev_turn and prev_plan:
+                    # Keep the two most recent linked requests, without result rows or SQL.
+                    questions = [prev_turn.question]
+                    if prev_turn.parent_turn_id:
+                        parent = db.scalar(select(QueryTurn).where(
+                            QueryTurn.id == prev_turn.parent_turn_id, QueryTurn.owner_id == owner_id,
+                            QueryTurn.session_id == sess.id, QueryTurn.dataset_id == dataset.id,
+                            QueryTurn.status == "SUCCEEDED",
+                        ))
+                        if parent and (visible_answer(parent, dataset) or {}).get("kind") not in {None, "stale"}:
+                            questions.insert(0, parent.question)
+                    previous = {**previous, "questions": questions}
+                react_agent = BoundedReActAgent(ctx)
+                if payload.analysis_mode == "auto" and (len(ctx.tables_by_id) > 5 or len(ctx.allowed_fields_by_id) > 100):
+                    _retrieve_for_model(db, owner_id, dataset, turn, dialect,
+                                        PlanningOutcome(plan=prev_plan, context=ctx), harness)
+                harness.retrieved_evidence.setdefault("total_tables", len(ctx.tables_by_id))
+                service = chat.ChatService(ctx, llm_client, harness, react_agent)
+                if payload.analysis_mode == "auto":
+                    if payload.live_updates:
+                        yield _format_sse("stage", {**common, "stage": "理解问题并选择分析方式", "progress": 12})
+                    intent, prev_plan, insight_field_id = service.decide(
+                        turn.question, previous, prev_plan, payload.base_plan_version,
+                        db=db, attempt_id=attempt.id, mysql_runner=mysql_runner,
+                    )
+                    decision = service.decision
+                else:
+                    decision = chat.Decision(
+                        action="query",
+                        tool="attribution" if payload.analysis_mode == "attribution" else "statistics",
+                        statistic=None if payload.analysis_mode == "attribution" else payload.analysis_mode,
+                    )
+                    intent, prev_plan, insight_field_id = decision.trace(), None, None
+                    harness.retrieved_evidence["analysis_mode"] = payload.analysis_mode
+                if payload.live_updates and _is_attempt_cancelled(
+                    db, concurrency=concurrency, turn_id=turn.id, attempt_id=attempt.id
+                ):
+                    _mark_cancelled_records(db, turn, attempt)
+                    yield _format_sse("cancelled", {**common, "status": "CANCELLED"})
+                    return
+                if not prev_plan and intent.intent_type != "interpret":
+                    turn.parent_turn_id = None
+                if not decision or decision.action == "query":
+                    outcome = resolve_query_plan(
+                        db, dataset=dataset, dialect=dialect, question=turn.question,
+                        previous_plan=prev_plan, context=ctx, insight_field_id=insight_field_id,
+                        calculation=decision.calculation if decision else None,
+                        analysis_metrics=intent.metric_hints if intent.intent_type == "attribution" or (
+                            decision and decision.tool == "statistics" and decision.statistic != "correlation"
+                        ) else (),
+                        analysis_group=intent.group_by if intent.intent_type == "deep_analysis" else None,
+                    )
+                    # A failed routing call must not silently select the first table or
+                    # answer a constrained question with an unfiltered dataset total.
+                    if (intent.used_fallback and outcome.plan and not outcome.needs_freeform_s1 and not prev_plan
+                            and (dataset.source_type == "MYSQL" or len(ctx.tables_by_id) > 1)):
+                        plan = outcome.plan
+                        mandatory = {str(f["field_id"]) for rule in ctx.rules for f in rule["filter_spec"]}
+                        has_scope = (plan.dimensions or plan.time_range or plan.join_relation_ids
+                                     or any(f.field_id not in mandatory for f in plan.filters))
+                        exact_metric = any(
+                            (ref.alias or "").casefold() == turn.question.strip().casefold()
+                            for ref in plan.metric_refs
+                        )
+                        if not has_scope and not exact_metric:
+                            decision = chat.Decision(
+                                action="clarify", needs_tables=True,
+                                text="暂时无法确认查询范围。请指定要统计的字段和筛选条件，或检查是否需要补充关联表。",
+                            )
+                            intent = decision.trace()
+                if decision and decision.action != "query":
+                    kind = intent.intent_type
+                    if payload.live_updates:
+                        label = {"interpret": "解读上次的查询结果", "clarify": "整理需要确认的条件",
+                                 "explore": "检查数据质量"}.get(kind, "整理字段与业务定义")
+                        yield _format_sse("stage", {**common, "stage": label, "progress": 80})
+                    harness.set_node("intent", "SUCCEEDED", kind)
+                    if decision and decision.text.strip() and kind in {"overview", "clarify"}:
+                        turn.answer_json = answer(
+                            dataset, kind, decision.text.strip(), suggestions=decision.suggestions,
+                            needs_tables=kind == "clarify" and decision.needs_tables,
+                            missing_concepts=[s[:64] for s in decision.missing_concepts] if decision.needs_tables else [],
+                        )
+                    else:
+                        turn.answer_json = explain(db, ctx, kind, turn.question, prev_turn, llm_client, harness)
+                    if payload.live_updates and concurrency.is_cancelled(turn.id, attempt.id):
+                        db.rollback()
+                        _mark_cancelled_records(db, turn, attempt)
+                        yield _format_sse("cancelled", {**common, "status": "CANCELLED"})
+                        return
+                    turn.status = attempt.status = "SUCCEEDED"
+                    attempt.ended_at = datetime.now(timezone.utc)
+                    harness.set_node("synthesis", "SUCCEEDED", kind)
+                    trace = _persist_query_trace(
+                        db, harness=harness, intent=intent, routed_agent="AnalysisAgent",
+                        attempt=attempt, turn=turn, owner_id=owner_id, dataset_id=dataset.id,
+                    )
+                    events = [
+                        _format_sse("intent.resolved", {**common, "intent": intent.model_dump()}),
+                        _format_sse("agent.routed", {**common, "routed_agent": "AnalysisAgent"}),
+                        *(_answer_chunks(turn) if payload.live_updates else ()),
+                        _format_sse("answer", {**common, "answer": turn.answer_json, "status": turn.status}),
+                        _format_sse("trace.summary", trace),
+                    ]
+                    db.commit()
+                    concurrency.release(user_id=owner_id, session_id=sess.id, attempt_id=attempt.id)
+                    yield from events
+                    return
 
-            retrieval_summary = hybrid_retrieve(
-                db,
+                routed_agent = chat.specialist(intent)
+                harness.set_node("intent", "SUCCEEDED", intent.intent_type)
+                review = service.review_statistic(turn.question, outcome.plan)
+                if review and review.action == "clarify":
+                    raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422, message=review.text)
+                if review:
+                    decision, intent = review, review.trace()
+                    routed_agent = chat.specialist(intent)
+                    harness.set_node("intent", "SUCCEEDED", intent.intent_type)
+                simple = outcome.plan and S0Compiler.supports(
+                    outcome.plan, ctx, needs_freeform_s1=outcome.needs_freeform_s1,
+                )
+                if harness.example_scores is None:
+                    if simple or outcome.clarification or (decision and decision.sql) or intent.intent_type in {"attribution", "deep_analysis"}:
+                        harness.set_node("retrieval", "SKIPPED", "bound_context")
+                    else:
+                        _retrieve_for_model(db, owner_id, dataset, turn, dialect, outcome, harness)
+
+                if not insight_field_id and outcome.plan and not outcome.plan.calculation and outcome.clarification is None:
+                    outcome.plan = enrich_followup_value_filter(
+                        question=turn.question,
+                        previous_plan=prev_plan,
+                        resolved_plan=outcome.plan,
+                        context=outcome.context,
+                        basis=outcome.basis,
+                        db=db,
+                        attempt_id=attempt.id,
+                        mysql_runner=mysql_runner,
+                        react_agent=react_agent,
+                    )
+
+            plan_version: Optional[QueryPlanVersion] = None
+            if outcome.plan is not None:
+                plan_version = QueryPlanVersion(
+                    turn_id=turn.id,
+                    version_no=outcome.plan.plan_version,
+                    plan_json=outcome.plan.model_dump(mode="json"),
+                    is_temporary_metric=outcome.plan.is_temporary_metric,
+                    schema_revision=dataset.schema_revision,
+                    semantic_revision=dataset.semantic_revision,
+                )
+                db.add(plan_version)
+
+            attribution_metric: Optional[Dict[str, Any]] = None
+            allow_s0_for_sandbox = False
+            if (
+                routed_agent == "AnalysisAgent"
+                and intent is not None
+                and intent.intent_type == "attribution"
+                and outcome.clarification is None
+            ):
+                if outcome.plan and len(outcome.plan.metric_refs) == 1:
+                    attribution_metric = outcome.context.metrics_by_id.get(outcome.plan.metric_refs[0].metric_id)
+                if not attribution_metric and outcome.plan and not outcome.plan.metric_refs:
+                    attribution_metric = AnalysisAgent.find_attribution_metric(turn.question, intent, outcome.context)
+                if outcome.plan and outcome.plan.time_range:
+                    raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422,
+                                   message="请明确列出要比较的两个周期，例如 2025-03 相比 2025-02。")
+                if not attribution_metric:
+                    raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422,
+                                   message="请明确指定一个已启用的归因指标。")
+            elif (
+                routed_agent == "AnalysisAgent"
+                and intent is not None
+                and intent.intent_type == "deep_analysis"
+                and outcome.plan is not None
+            ):
+                if decision and decision.statistic in {"pareto", "quantile"} and (
+                    len(outcome.plan.metric_refs) != 1 or len(outcome.plan.dimensions) != 1
+                ):
+                    raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422,
+                                   message="请指定一个分组字段和一个已启用的指标，例如按地区统计销售额。")
+                allow_s0_for_sandbox = True
+                outcome.plan.limit = min(settings.result_cache_max_rows, settings.sandbox_max_rows, 10000)
+
+            initial_strategy, initial_candidate, few_shot_examples = _prepare_initial_candidate(
+                db=db,
                 owner_id=owner_id,
-                dataset_id=dataset.id,
+                dataset=dataset,
+                outcome=outcome,
                 question=turn.question,
-                dialect=dialect,
+                llm_client=llm_client,
+                react_agent=react_agent,
+                harness=harness,
+                skip_initial_sql=attribution_metric is not None,
+                allow_s0_for_sandbox=allow_s0_for_sandbox, decision=decision,
             )
-            harness.retrieved_evidence = {
-                "selected_table_ids": retrieval_summary["selected_table_ids"],
-                "total_tables": retrieval_summary["total_tables"],
-                "selected_tables_count": retrieval_summary["selected_tables_count"],
-                "schema_compression_ratio": retrieval_summary["schema_compression_ratio"],
-                "matched_metric_ids": retrieval_summary["matched_metric_ids"],
-                "matched_term_ids": retrieval_summary["matched_term_ids"],
-                "matched_rule_ids": retrieval_summary["matched_rule_ids"],
-                "few_shot_ids": [ex["id"] for ex in retrieval_summary["few_shot_examples"]],
-                "embedding_degraded": retrieval_summary["embedding_degraded"],
-            }
-            harness.set_node(
-                "retrieval",
-                "SUCCEEDED",
-                f"compression={retrieval_summary['schema_compression_ratio']}",
-            )
+            db.commit()
+        except Exception:
+            concurrency.release(user_id=owner_id, session_id=sess.id, attempt_id=attempt.id)
+            db.rollback()
+            raise
 
-            react_agent = BoundedReActAgent(outcome.context)
-            if outcome.clarification is None and outcome.plan is not None:
-                outcome.plan = enrich_followup_value_filter(
-                    question=turn.question,
-                    previous_plan=prev_plan,
-                    resolved_plan=outcome.plan,
-                    context=outcome.context,
-                    basis=outcome.basis,
-                    db=db,
-                    attempt_id=attempt.id,
-                    mysql_runner=mysql_runner,
-                    react_agent=react_agent,
-                )
-
-        plan_version: Optional[QueryPlanVersion] = None
-        if outcome.plan is not None:
-            plan_version = QueryPlanVersion(
-                turn_id=turn.id,
-                version_no=outcome.plan.plan_version,
-                plan_json=outcome.plan.model_dump(mode="json"),
-                is_temporary_metric=outcome.plan.is_temporary_metric,
-                schema_revision=dataset.schema_revision,
-                semantic_revision=dataset.semantic_revision,
-            )
-            db.add(plan_version)
-
-        attribution_metric: Optional[Dict[str, Any]] = None
-        allow_s0_for_sandbox = False
-        if (
-            routed_agent == "AnalysisAgent"
-            and intent is not None
-            and intent.intent_type == "attribution"
-            and outcome.clarification is None
-        ):
-            attribution_metric = AnalysisAgent.find_attribution_metric(
-                turn.question, intent, outcome.context
-            )
-        elif (
-            routed_agent == "AnalysisAgent"
-            and intent is not None
-            and intent.intent_type == "deep_analysis"
-            and outcome.plan is not None
-            and not any(
-                tok in turn.question for tok in ("同比", "环比", "占比", "百分比", "累计", "窗口", "子查询")
-            )
-        ):
-            allow_s0_for_sandbox = True
-            if outcome.plan.query_type == "detail":
-                outcome.plan.limit = min(
-                    max(outcome.plan.limit, 1000), settings.sandbox_max_rows
-                )
-
-        initial_strategy, initial_candidate, few_shot_examples = _prepare_initial_candidate(
-            db=db,
+        stream_iter = _execute_plan_and_stream(
+            db,
             owner_id=owner_id,
+            sess=sess,
             dataset=dataset,
+            turn=turn,
+            attempt=attempt,
+            plan_version=plan_version,
             outcome=outcome,
-            question=turn.question,
+            initial_strategy=initial_strategy,
+            initial_candidate=initial_candidate,
             llm_client=llm_client,
+            mysql_runner=mysql_runner,
+            storage=storage,
+            concurrency=concurrency,
+            few_shot_examples=few_shot_examples,
             react_agent=react_agent,
             harness=harness,
-            skip_initial_sql=attribution_metric is not None,
-            allow_s0_for_sandbox=allow_s0_for_sandbox,
+            intent=intent,
+            routed_agent=routed_agent,
+            attribution_metric=attribution_metric, decision=decision, live_updates=payload.live_updates,
         )
+        yield from stream_iter
+
+    if not payload.live_updates:
+        # Preserve HTTP validation failures for clients using the original event contract.
+        events = prepare()
+        return StreamingResponse(chain([next(events)], events), media_type="text/event-stream")
+
+    # Make this turn cancellable while retrieval and model selection are still running.
+    try:
         db.commit()
     except Exception:
-        concurrency.release(user_id=owner_id, session_id=sess.id, attempt_id=attempt.id)
-        db.rollback()
+        concurrency.release(user_id=owner_id, session_id=session_id, attempt_id=attempt_id)
         raise
 
-    stream_iter = _execute_plan_and_stream(
-        db,
-        owner_id=owner_id,
-        sess=sess,
-        dataset=dataset,
-        turn=turn,
-        attempt=attempt,
-        plan_version=plan_version,
-        outcome=outcome,
-        initial_strategy=initial_strategy,
-        initial_candidate=initial_candidate,
-        llm_client=llm_client,
-        mysql_runner=mysql_runner,
-        storage=storage,
-        concurrency=concurrency,
-        few_shot_examples=few_shot_examples,
-        react_agent=react_agent,
-        harness=harness,
-        intent=intent,
-        routed_agent=routed_agent,
-        attribution_metric=attribution_metric,
+    def cleanup():
+        # A disconnected client can stop consuming before the execution iterator starts.
+        concurrency.release(user_id=owner_id, session_id=session_id, attempt_id=attempt_id)
+        db.rollback()
+        db.refresh(attempt)
+        if attempt.status == "RUNNING":
+            _mark_cancelled_records(db, turn, attempt)
+
+    def live() -> Iterator[str]:
+        try:
+            yield _format_sse("stage", {**common, "stage": "核对可用数据和字段", "progress": 5})
+            yield from prepare()
+        except Exception as exc:
+            db.rollback()
+            db.refresh(attempt)
+            if attempt.status == "CANCELLED":
+                yield _format_sse("cancelled", {**common, "status": "CANCELLED"})
+                return
+            if attempt.status != "RUNNING":
+                raise
+            code = exc.code if isinstance(exc, AppError) else ErrorCode.SQL_GENERATION_FAILED
+            message = exc.message if isinstance(exc, AppError) else "暂时无法完成分析，请重试。"
+            attempt.status = turn.status = "FAILED"
+            attempt.ended_at = datetime.now(timezone.utc)
+            attempt.error_code, attempt.error_message = code, message
+            db.commit()
+            yield _format_sse("error", {**common, "error_code": code, "message": message})
+
+    return StreamingResponse(
+        live(), media_type="text/event-stream", background=BackgroundTask(cleanup),
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
     )
-    return StreamingResponse(stream_iter, media_type="text/event-stream")
 
 
 def prepare_and_stream_clarification(
@@ -1530,8 +1867,13 @@ def prepare_and_stream_clarification(
         turn.status = "RUNNING"
 
         dialect = _dataset_dialect(db, dataset)
+        evidence = db.scalar(select(QueryTrace.retrieved_evidence_json).where(
+            QueryTrace.attempt_id == clar.attempt_id, QueryTrace.owner_id == owner_id
+        )) or {}
+        scope_ids = evidence.get("scope_table_ids", [])
         outcome = resolve_query_plan(
             db,
+            context=build_planner_context(db, dataset, dialect, scope_ids),
             dataset=dataset,
             dialect=dialect,
             question=turn.question,
@@ -1554,17 +1896,11 @@ def prepare_and_stream_clarification(
 
         react_agent = BoundedReActAgent(outcome.context)
         harness = ExecutionHarness(settings)
-        intent, intent_usage = IntentAgent.classify(
-            turn.question,
-            llm_client=llm_client,
-            metric_names=[str(m["name"]) for m in outcome.context.metrics_by_id.values()],
-            dimension_names=[
-                str(f["display_name"]) for f in outcome.context.allowed_fields_by_id.values()
-            ],
-        )
-        harness.record_model_usage(intent_usage)
+        if scope_ids:
+            harness.retrieved_evidence["scope_table_ids"] = scope_ids
+        intent = IntentPacket(intent_type="data_query")
         harness.set_node("intent", "SUCCEEDED", intent.intent_type)
-        routed_agent = Supervisor.route(intent)
+        routed_agent = chat.specialist(intent)
         initial_strategy, initial_candidate, few_shot_examples = _prepare_initial_candidate(
             db=db,
             owner_id=owner_id,
@@ -1763,12 +2099,18 @@ def get_turn_trace(db: Session, *, owner_id: uuid.UUID, turn_id: str) -> Dict[st
             message="查询轨迹不存在。",
             status_code=status.HTTP_404_NOT_FOUND,
         )
+    latest_exec = db.scalar(
+        select(QueryExecution)
+        .where(QueryExecution.attempt_id == trace.attempt_id)
+        .order_by(QueryExecution.repair_round.desc())
+    )
     return {
         "id": str(trace.id),
         "turn_id": str(trace.turn_id),
         "attempt_id": str(trace.attempt_id),
         "dataset_id": str(trace.dataset_id),
         "routed_agent": trace.routed_agent,
+        "sql_strategy": latest_exec.strategy if latest_exec else None,
         "intent": trace.intent_json,
         "model_tier_usage": trace.model_tier_usage_json,
         "retrieved_evidence": trace.retrieved_evidence_json,

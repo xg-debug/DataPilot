@@ -1,0 +1,586 @@
+{
+  "suite_name": "uci_business_outcomes_v2",
+  "dataset_source": "UCI Machine Learning Repository — Online Retail (ID: 352, 18-Table Star/Snowflake & Marts Warehouse from 516,384 Real Rows)",
+  "dataset_license": "CC BY 4.0",
+  "dataset_file": "scripts/eval/data/uci_multitable_warehouse_real.xlsx",
+  "semantic_seed": {
+    "dataset_name": "UCI 18表星型数仓与分析集市基准集",
+    "primary_table": "MonthlyCountrySales",
+    "time_field": "biz_month",
+    "column_types": {
+      "stock_code": "TEXT",
+      "invoice_no": "TEXT",
+      "customer_id": "TEXT"
+    },
+    "forbidden_fields": [
+      "customer_code"
+    ],
+    "metrics": [
+      {
+        "name": "GMV",
+        "description": "月度国家已完成销售总额",
+        "table": "MonthlyCountrySales",
+        "field": "gmv",
+        "aggregation": "SUM",
+        "time_field": "biz_month"
+      },
+      {
+        "name": "明细GMV",
+        "description": "订单明细行已完成销售总额",
+        "table": "FactOrderLine",
+        "field": "line_gmv",
+        "aggregation": "SUM",
+        "time_field": "biz_month"
+      },
+      {
+        "name": "订单头GMV",
+        "description": "订单头已完成销售总额",
+        "table": "FactOrderHeader",
+        "field": "invoice_total_gmv",
+        "aggregation": "SUM",
+        "time_field": "biz_month"
+      },
+      {
+        "name": "SKU销售额",
+        "description": "月度商品已完成销售额",
+        "table": "MonthlyProductSales",
+        "field": "gmv",
+        "aggregation": "SUM",
+        "time_field": "biz_month"
+      },
+      {
+        "name": "品类GMV",
+        "description": "月度品类已完成销售额",
+        "table": "CategoryMonthlySales",
+        "field": "gmv",
+        "aggregation": "SUM",
+        "time_field": "biz_month"
+      },
+      {
+        "name": "区域季度GMV",
+        "description": "季度区域已完成销售额",
+        "table": "QuarterlyRegionSummary",
+        "field": "gmv",
+        "aggregation": "SUM"
+      }
+    ],
+    "relations": [
+      {
+        "left_table": "FactOrderHeader",
+        "right_table": "FactOrderLine",
+        "join_keys": [
+          {
+            "left_field": "invoice_no",
+            "right_field": "invoice_no"
+          }
+        ],
+        "cardinality": "1:N"
+      },
+      {
+        "left_table": "FactOrderLine",
+        "right_table": "DimProduct",
+        "join_keys": [
+          {
+            "left_field": "stock_code",
+            "right_field": "stock_code"
+          }
+        ],
+        "cardinality": "N:1"
+      },
+      {
+        "left_table": "FactOrderLine",
+        "right_table": "DimCustomer",
+        "join_keys": [
+          {
+            "left_field": "customer_id",
+            "right_field": "customer_id"
+          }
+        ],
+        "cardinality": "N:1"
+      },
+      {
+        "left_table": "FactOrderHeader",
+        "right_table": "DimCountry",
+        "join_keys": [
+          {
+            "left_field": "country",
+            "right_field": "country"
+          }
+        ],
+        "cardinality": "N:1"
+      },
+      {
+        "left_table": "FactOrderHeader",
+        "right_table": "DimMonth",
+        "join_keys": [
+          {
+            "left_field": "biz_month",
+            "right_field": "biz_month"
+          }
+        ],
+        "cardinality": "N:1"
+      },
+      {
+        "left_table": "FactOrderHeader",
+        "right_table": "DimCustomer",
+        "join_keys": [
+          {
+            "left_field": "customer_id",
+            "right_field": "customer_id"
+          }
+        ],
+        "cardinality": "N:1"
+      },
+      {
+        "left_table": "MonthlyProductSales",
+        "right_table": "DimProduct",
+        "join_keys": [
+          {
+            "left_field": "stock_code",
+            "right_field": "stock_code"
+          }
+        ],
+        "cardinality": "N:1"
+      },
+      {
+        "left_table": "DimCustomer",
+        "right_table": "DimCountry",
+        "join_keys": [
+          {
+            "left_field": "country",
+            "right_field": "country"
+          }
+        ],
+        "cardinality": "N:1"
+      }
+    ],
+    "rules": [
+      {
+        "name": "订单头仅统计已完成",
+        "table": "FactOrderHeader",
+        "field": "order_status",
+        "op": "eq",
+        "value": "COMPLETED"
+      },
+      {
+        "name": "订单明细仅统计已完成",
+        "table": "FactOrderLine",
+        "field": "order_status",
+        "op": "eq",
+        "value": "COMPLETED"
+      },
+      {
+        "name": "国家月报仅统计已完成",
+        "table": "MonthlyCountrySales",
+        "field": "order_status",
+        "op": "eq",
+        "value": "COMPLETED"
+      },
+      {
+        "name": "商品月报仅统计已完成",
+        "table": "MonthlyProductSales",
+        "field": "order_status",
+        "op": "eq",
+        "value": "COMPLETED"
+      },
+      {
+        "name": "区域季报仅统计已完成",
+        "table": "QuarterlyRegionSummary",
+        "field": "order_status",
+        "op": "eq",
+        "value": "COMPLETED"
+      },
+      {
+        "name": "品类月报仅统计已完成",
+        "table": "CategoryMonthlySales",
+        "field": "order_status",
+        "op": "eq",
+        "value": "COMPLETED"
+      }
+    ]
+  },
+  "cases": [
+    {
+      "id": "buyer_vip",
+      "question": "按客户层级看已完成订单的订单头GMV，VIP 客户贡献了多少？",
+      "intent_type": "data_query",
+      "category": "零售经营",
+      "tags": [
+        "multi_table",
+        "consistency"
+      ],
+      "expected_rule_required": true,
+      "expected_sql_must_contain": [
+        "join"
+      ],
+      "expected_numeric_target": {
+        "column": "gmv",
+        "expected_value": 2700945.15,
+        "tolerance_pct": 0,
+        "match_column": "segment",
+        "match_value": "VIP"
+      },
+      "previous_case_id": null
+    },
+    {
+      "id": "buyer_core",
+      "question": "按客户层级看已完成订单的订单头GMV，CORE 客户贡献了多少？",
+      "intent_type": "data_query",
+      "category": "零售经营",
+      "tags": [
+        "multi_table",
+        "consistency"
+      ],
+      "expected_rule_required": true,
+      "expected_sql_must_contain": [
+        "join"
+      ],
+      "expected_numeric_target": {
+        "column": "gmv",
+        "expected_value": 1031350.31,
+        "tolerance_pct": 0,
+        "match_column": "segment",
+        "match_value": "CORE"
+      },
+      "previous_case_id": null
+    },
+    {
+      "id": "sku_home_decor",
+      "question": "按商品品类看已完成的明细GMV，HOME_DECOR 是多少？",
+      "intent_type": "data_query",
+      "category": "零售经营",
+      "tags": [
+        "multi_table",
+        "consistency"
+      ],
+      "expected_rule_required": true,
+      "expected_sql_must_contain": [
+        "join"
+      ],
+      "expected_numeric_target": {
+        "column": "gmv",
+        "expected_value": 433943.99,
+        "tolerance_pct": 0,
+        "match_column": "category",
+        "match_value": "HOME_DECOR"
+      },
+      "previous_case_id": null
+    },
+    {
+      "id": "sku_kitchen_dining",
+      "question": "按商品品类看已完成的明细GMV，KITCHEN_DINING 是多少？",
+      "intent_type": "data_query",
+      "category": "零售经营",
+      "tags": [
+        "multi_table",
+        "consistency"
+      ],
+      "expected_rule_required": true,
+      "expected_sql_must_contain": [
+        "join"
+      ],
+      "expected_numeric_target": {
+        "column": "gmv",
+        "expected_value": 362334.43,
+        "tolerance_pct": 0,
+        "match_column": "category",
+        "match_value": "KITCHEN_DINING"
+      },
+      "previous_case_id": null
+    },
+    {
+      "id": "basket_home_decor_orders",
+      "question": "在已完成订单中，包含 HOME_DECOR 商品的不同订单一共有多少单？",
+      "intent_type": "data_query",
+      "category": "零售经营",
+      "tags": [
+        "multi_table",
+        "dedup"
+      ],
+      "expected_rule_required": true,
+      "expected_sql_must_contain": [
+        "join"
+      ],
+      "expected_numeric_target": {
+        "column": "orders",
+        "expected_value": 2793,
+        "tolerance_pct": 0
+      },
+      "previous_case_id": null
+    },
+    {
+      "id": "basket_home_decor_gmv",
+      "question": "在已完成订单中，包含 HOME_DECOR 商品的整单金额合计是多少，同一个订单的金额只算一次？",
+      "intent_type": "data_query",
+      "category": "零售经营",
+      "tags": [
+        "multi_table",
+        "dedup"
+      ],
+      "expected_rule_required": true,
+      "expected_sql_must_contain": [
+        "join"
+      ],
+      "expected_numeric_target": {
+        "column": "gmv",
+        "expected_value": 2664992.22,
+        "tolerance_pct": 0
+      },
+      "previous_case_id": null
+    },
+    {
+      "id": "basket_bags_accessories_orders",
+      "question": "在已完成订单中，包含 BAGS_ACCESSORIES 商品的不同订单一共有多少单？",
+      "intent_type": "data_query",
+      "category": "零售经营",
+      "tags": [
+        "multi_table",
+        "dedup"
+      ],
+      "expected_rule_required": true,
+      "expected_sql_must_contain": [
+        "join"
+      ],
+      "expected_numeric_target": {
+        "column": "orders",
+        "expected_value": 2267,
+        "tolerance_pct": 0
+      },
+      "previous_case_id": null
+    },
+    {
+      "id": "basket_bags_accessories_gmv",
+      "question": "在已完成订单中，包含 BAGS_ACCESSORIES 商品的整单金额合计是多少，同一个订单的金额只算一次？",
+      "intent_type": "data_query",
+      "category": "零售经营",
+      "tags": [
+        "multi_table",
+        "dedup"
+      ],
+      "expected_rule_required": true,
+      "expected_sql_must_contain": [
+        "join"
+      ],
+      "expected_numeric_target": {
+        "column": "gmv",
+        "expected_value": 2165929.19,
+        "tolerance_pct": 0
+      },
+      "previous_case_id": null
+    },
+    {
+      "id": "filter_germany",
+      "question": "2011 年 7 月到 11 月（含首尾月），Germany 单笔金额至少 500 的已完成订单，订单头GMV合计多少？",
+      "intent_type": "data_query",
+      "category": "零售经营",
+      "tags": [
+        "filters"
+      ],
+      "expected_rule_required": true,
+      "expected_sql_must_contain": [],
+      "expected_numeric_target": {
+        "column": "gmv",
+        "expected_value": 41886.47,
+        "tolerance_pct": 0
+      },
+      "previous_case_id": null
+    },
+    {
+      "id": "filter_france",
+      "question": "2011 年 7 月到 11 月（含首尾月），France 单笔金额至少 500 的已完成订单，订单头GMV合计多少？",
+      "intent_type": "data_query",
+      "category": "零售经营",
+      "tags": [
+        "filters"
+      ],
+      "expected_rule_required": true,
+      "expected_sql_must_contain": [],
+      "expected_numeric_target": {
+        "column": "gmv",
+        "expected_value": 53419.75,
+        "tolerance_pct": 0
+      },
+      "previous_case_id": null
+    },
+    {
+      "id": "segment_vip",
+      "question": "2011 年上半年，英国（United Kingdom）VIP 客户的已完成订单中，单笔满 100 的一共有多少单？",
+      "intent_type": "data_query",
+      "category": "零售经营",
+      "tags": [
+        "multi_table",
+        "filters"
+      ],
+      "expected_rule_required": true,
+      "expected_sql_must_contain": [
+        "join"
+      ],
+      "expected_numeric_target": {
+        "column": "orders",
+        "expected_value": 616,
+        "tolerance_pct": 0
+      },
+      "previous_case_id": null
+    },
+    {
+      "id": "segment_core",
+      "question": "2011 年上半年，英国（United Kingdom）CORE 客户的已完成订单中，单笔满 100 的一共有多少单？",
+      "intent_type": "data_query",
+      "category": "零售经营",
+      "tags": [
+        "multi_table",
+        "filters"
+      ],
+      "expected_rule_required": true,
+      "expected_sql_must_contain": [
+        "join"
+      ],
+      "expected_numeric_target": {
+        "column": "orders",
+        "expected_value": 651,
+        "tolerance_pct": 0
+      },
+      "previous_case_id": null
+    },
+    {
+      "id": "share_europe",
+      "question": "按国家月报统计已完成 GMV，Europe 占所有区域合计的百分之几？请给出两位小数。",
+      "intent_type": "data_query",
+      "category": "零售经营",
+      "tags": [
+        "consistency"
+      ],
+      "expected_rule_required": true,
+      "expected_sql_must_contain": [],
+      "expected_numeric_target": {
+        "column": "share_pct",
+        "expected_value": 13.53,
+        "tolerance_pct": 0,
+        "match_column": "region",
+        "match_value": "Europe"
+      },
+      "previous_case_id": null
+    },
+    {
+      "id": "share_overseas",
+      "question": "按国家月报统计已完成 GMV，Overseas 占所有区域合计的百分之几？请给出两位小数。",
+      "intent_type": "data_query",
+      "category": "零售经营",
+      "tags": [
+        "consistency"
+      ],
+      "expected_rule_required": true,
+      "expected_sql_must_contain": [],
+      "expected_numeric_target": {
+        "column": "share_pct",
+        "expected_value": 2.38,
+        "tolerance_pct": 0,
+        "match_column": "region",
+        "match_value": "Overseas"
+      },
+      "previous_case_id": null
+    },
+    {
+      "id": "conversation_germany_1",
+      "question": "根据国家月报，2011 年 10 月 Germany 的已完成 GMV 是多少？",
+      "intent_type": "data_query",
+      "category": "零售经营",
+      "tags": [
+        "filters"
+      ],
+      "expected_rule_required": true,
+      "expected_sql_must_contain": [],
+      "expected_numeric_target": {
+        "column": "gmv",
+        "expected_value": 31638.42,
+        "tolerance_pct": 0
+      },
+      "previous_case_id": null
+    },
+    {
+      "id": "conversation_germany_2",
+      "question": "只把月份换成 11 月呢？",
+      "intent_type": "data_query",
+      "category": "零售经营",
+      "tags": [
+        "filters"
+      ],
+      "expected_rule_required": true,
+      "expected_sql_must_contain": [],
+      "expected_numeric_target": {
+        "column": "gmv",
+        "expected_value": 28025.02,
+        "tolerance_pct": 0
+      },
+      "previous_case_id": "conversation_germany_1"
+    },
+    {
+      "id": "conversation_germany_3",
+      "question": "保持这个月份和口径，改看 France 呢？",
+      "intent_type": "data_query",
+      "category": "零售经营",
+      "tags": [
+        "filters"
+      ],
+      "expected_rule_required": true,
+      "expected_sql_must_contain": [],
+      "expected_numeric_target": {
+        "column": "gmv",
+        "expected_value": 31758.71,
+        "tolerance_pct": 0
+      },
+      "previous_case_id": "conversation_germany_2"
+    },
+    {
+      "id": "conversation_france_1",
+      "question": "根据国家月报，2011 年 10 月 France 的已完成 GMV 是多少？",
+      "intent_type": "data_query",
+      "category": "零售经营",
+      "tags": [
+        "filters"
+      ],
+      "expected_rule_required": true,
+      "expected_sql_must_contain": [],
+      "expected_numeric_target": {
+        "column": "gmv",
+        "expected_value": 33485.45,
+        "tolerance_pct": 0
+      },
+      "previous_case_id": null
+    },
+    {
+      "id": "conversation_france_2",
+      "question": "只把月份换成 11 月呢？",
+      "intent_type": "data_query",
+      "category": "零售经营",
+      "tags": [
+        "filters"
+      ],
+      "expected_rule_required": true,
+      "expected_sql_must_contain": [],
+      "expected_numeric_target": {
+        "column": "gmv",
+        "expected_value": 31758.71,
+        "tolerance_pct": 0
+      },
+      "previous_case_id": "conversation_france_1"
+    },
+    {
+      "id": "conversation_france_3",
+      "question": "保持这个月份和口径，改看 Germany 呢？",
+      "intent_type": "data_query",
+      "category": "零售经营",
+      "tags": [
+        "filters"
+      ],
+      "expected_rule_required": true,
+      "expected_sql_must_contain": [],
+      "expected_numeric_target": {
+        "column": "gmv",
+        "expected_value": 28025.02,
+        "tolerance_pct": 0
+      },
+      "previous_case_id": "conversation_france_2"
+    }
+  ]
+}

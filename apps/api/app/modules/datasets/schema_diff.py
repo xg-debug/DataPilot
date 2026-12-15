@@ -26,6 +26,7 @@ class SchemaFieldSpec:
     nullable: bool = True
     comment: str = ""
     sensitive_risk_reason: Optional[str] = None
+    profile: Optional[dict] = None
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,7 @@ def apply_schema_sync_and_invalidate(
     *,
     version_id: Optional[uuid.UUID] = None,
     active_revision: int = 1,
+    append_only: bool = False,
 ) -> Dict[str, Any]:
     """Synchronize DatasetTable/DatasetField metadata and selectively invalidate affected semantics (D-07)."""
     existing_tables = list(
@@ -76,7 +78,7 @@ def apply_schema_sync_and_invalidate(
 
     # 1. Handle removed tables
     for logical_name, old_tbl in existing_by_logical.items():
-        if logical_name in incoming_by_logical:
+        if append_only or logical_name in incoming_by_logical:
             continue
         old_tbl.is_active = False
         removed_tables.append(old_tbl.display_name)
@@ -118,6 +120,7 @@ def apply_schema_sync_and_invalidate(
                     DatasetField(
                         id=uuid.uuid4(),
                         table_id=new_tbl.id,
+                        metadata_json=fspec.profile,
                         physical_name=fspec.physical_name,
                         display_name=fspec.display_name,
                         data_type=fspec.data_type,
@@ -130,6 +133,9 @@ def apply_schema_sync_and_invalidate(
                     )
                 )
                 added_fields.append(f"{spec.display_name}.{fspec.physical_name}")
+            continue
+
+        if append_only:
             continue
 
         # Update existing table pointer/row estimate without changing its UUID (AC-09)
@@ -165,6 +171,7 @@ def apply_schema_sync_and_invalidate(
                     DatasetField(
                         id=uuid.uuid4(),
                         table_id=existing_tbl.id,
+                        metadata_json=fspec.profile,
                         physical_name=fspec.physical_name,
                         display_name=fspec.display_name,
                         data_type=fspec.data_type,
@@ -179,6 +186,7 @@ def apply_schema_sync_and_invalidate(
                 added_fields.append(f"{existing_tbl.display_name}.{fspec.physical_name}")
             else:
                 old_f.nullable = fspec.nullable
+                old_f.metadata_json = fspec.profile
                 old_f.comment = fspec.comment
                 if old_f.data_type != fspec.data_type:
                     old_type = old_f.data_type

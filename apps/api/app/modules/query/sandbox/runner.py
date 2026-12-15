@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import sys
 import time
@@ -58,8 +59,8 @@ def pareto_analysis(input_rows, category_col, value_col):
     a_items = []
     for cat, val in ordered:
         share = (val / total * 100.0) if total > 0 else 0.0
+        tier = "A类(核心80%)" if cum < 80.0 - 1e-9 else ("B类(80%~95%)" if cum < 95.0 - 1e-9 else "C类(长尾)")
         cum += share
-        tier = "A类(核心80%)" if (cum <= 80.0 or not a_items) else ("B类(80%~95%)" if cum <= 95.0 else "C类(长尾)")
         if tier.startswith("A类"):
             a_items.append(cat)
         out_rows.append({
@@ -71,7 +72,7 @@ def pareto_analysis(input_rows, category_col, value_col):
         })
     return {
         "analysis_kind": "pareto",
-        "summary": f"帕累托分析完成：共 {len(out_rows)} 个分组，头部 {len(a_items)} 项（{', '.join(a_items[:5])}）贡献了核心主力规模。",
+        "summary": f"共 {len(out_rows)} 个分组，前 {len(a_items)} 项合计占{value_col}的 {out_rows[len(a_items)-1]['累计占比(%)']}%。其中 {ordered[0][0]} 占 {out_rows[0]['占比(%)']}%。",
         "columns": [category_col, value_col, "占比(%)", "累计占比(%)", "帕累托分层"],
         "rows": out_rows,
         "chart_recommendation": {"chart_type": "bar", "x_field": category_col, "y_fields": [value_col, "累计占比(%)"]},
@@ -127,12 +128,18 @@ def pearson_correlation(input_rows, col_x, col_y):
         try:
             vx, vy = r.get(col_x), r.get(col_y)
             if vx is not None and vy is not None:
-                xs.append(float(vx))
-                ys.append(float(vy))
+                x, y = float(vx), float(vy)
+                xs.append(x)
+                ys.append(y)
         except (TypeError, ValueError):
             continue
-    if len(xs) < 2:
-        corr = 0.0
+    if len(xs) < 2 or len(set(xs)) == 1 or len(set(ys)) == 1:
+        return {
+            "analysis_kind": "correlation",
+            "summary": "有效样本不足或数值没有变化，无法计算相关系数。",
+            "columns": ["样本数", "Pearson相关系数"],
+            "rows": [{"样本数": len(xs), "Pearson相关系数": None}],
+        }
     else:
         mx, my = statistics.fmean(xs), statistics.fmean(ys)
         num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
@@ -269,6 +276,7 @@ def build_builtin_analysis_script(
     question: str,
     columns: List[str],
     rows: List[Dict[str, Any]],
+    *, statistic: str | None = None,
 ) -> tuple[str, str]:
     """Construct a safe deterministic sandbox script matching the user's secondary analysis intent."""
     q_low = (question or "").lower()
@@ -299,16 +307,27 @@ def build_builtin_analysis_script(
     val_col = numeric_cols[-1] if numeric_cols else (columns[-1] if columns else "value")
     cat_col = categorical_cols[0] if categorical_cols else (columns[0] if columns else "category")
 
-    if "相关" in q_low and len(numeric_cols) >= 2:
+    if statistic == "correlation" or (not statistic and "相关" in q_low):
+        if len(numeric_cols) != 2:
+            raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422, message="请指定两个数值字段计算相关性。")
         c1 = json.dumps(numeric_cols[0], ensure_ascii=False)
         c2 = json.dumps(numeric_cols[1], ensure_ascii=False)
         return "correlation", f"result = pearson_correlation(rows, {c1}, {c2})"
 
-    if any(k in q_low for k in ("分位", "中位", "分布", "箱线")):
+    if not numeric_cols:
+        raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422, message="请指定可用于统计的数值指标。")
+    if statistic == "quantile" or (not statistic and any(k in q_low for k in ("分位", "中位", "分布", "箱线"))):
         vc = json.dumps(val_col, ensure_ascii=False)
         return "quantile", f"result = quantile_summary(rows, {vc})"
 
-    # Default / Pareto
+    if cat_col == val_col or len(columns) != 2:
+        raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422, message="集中度分析需要一个分组字段和一个数值指标。")
+    try:
+        values = [float(row[val_col]) for row in rows if row.get(val_col) is not None]
+    except (ValueError, TypeError):
+        values = []
+    if not values or not all(math.isfinite(v) and v >= 0 for v in values) or sum(values) <= 0:
+        raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422, message="集中度分析要求各组数值非负且合计大于零。")
     cc = json.dumps(cat_col, ensure_ascii=False)
     vc = json.dumps(val_col, ensure_ascii=False)
     return "pareto", f"result = pareto_analysis(rows, {cc}, {vc})"

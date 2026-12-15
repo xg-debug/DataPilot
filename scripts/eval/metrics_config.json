@@ -1,6 +1,4 @@
 {
-  "pass_threshold": 60.0,
-  "fail_on_zero_enabled_dim": true,
   "intent_weights": {
     "data_query": {
       "D1": 0.0,

@@ -136,6 +136,36 @@ def _build_filter_clause(
     )
 
 
+def _calculate(stmt, spec):
+    # Keep all rows through the aggregation and window. Apply focus and LIMIT last.
+    base = stmt.order_by(None).subquery("group_values")
+    dims = list(base.c)[:-1]
+    key, value = dims[-1], list(base.c)[-1]
+    if spec.operation == "rank":
+        expr = sa.func.rank().over(partition_by=dims[:-1] or None, order_by=value.desc())
+    elif spec.operation == "share":
+        expr = sa.type_coerce(value, sa.Numeric) * 100.0 / sa.func.nullif(sa.func.sum(value).over(), 0)
+    elif spec.operation == "cumulative":
+        expr = sa.func.sum(value).over(order_by=key, rows=(None,0))
+    else:
+        expr = None
+    if expr is not None:
+        result = sa.select(base, expr.label(spec.output)).subquery("calculated")
+    else:
+        result = base
+    stmt = sa.select(result)
+    if spec.focus is not None:
+        stmt = stmt.where(result.c[key.name] == sa.bindparam("focus_value", spec.focus))
+    if spec.top_n:
+        stmt = stmt.where(result.c[spec.output] <= sa.bindparam("top_n",spec.top_n))
+    order = [result.c[d.name] for d in dims[:-1]]
+    if spec.operation == "rank":
+        order.append(result.c[spec.output])
+    elif spec.operation in ("group","share"):
+        order.append(result.c[value.name].desc())
+    return stmt.order_by(*order,result.c[key.name])
+
+
 class S0Compiler:
     """Deterministic SQLAlchemy Core compiler for semantic ResolvedQueryPlan."""
 
@@ -380,6 +410,8 @@ class S0Compiler:
         if order_clauses:
             stmt = stmt.order_by(*order_clauses)
 
+        if plan.calculation:
+            stmt = _calculate(stmt, plan.calculation)
         compiled = stmt.compile(dialect=_compile_dialect(dialect_name))
         limit_val = max(1, min(int(plan.limit or 200), 10000))
         sql_str = f"{compiled}\nLIMIT {limit_val}"

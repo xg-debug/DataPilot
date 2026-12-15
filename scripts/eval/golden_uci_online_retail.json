@@ -342,6 +342,7 @@
 
     {
       "id": "uci_da_01",
+      "expected_statistics": {"占比(%)": 84.09},
       "intent_type": "deep_analysis",
       "category": "帕累托二八分析",
       "question": "按 country 统计 GMV 并做帕累托二八分析",
@@ -354,6 +355,7 @@
     },
     {
       "id": "uci_da_02",
+      "expected_statistics": {"占比(%)": 84.09},
       "intent_type": "deep_analysis",
       "category": "帕累托二八分析",
       "question": "按 region 统计 GMV 并做帕累托二八分析",
@@ -366,6 +368,7 @@
     },
     {
       "id": "uci_da_03",
+      "expected_statistics": {"中位数 (P50)": 760439.14, "P90 分位数": 1145340.387},
       "intent_type": "deep_analysis",
       "category": "分位数统计",
       "question": "按 biz_month 统计 GMV 的分位数分布",
@@ -377,6 +380,7 @@
     },
     {
       "id": "uci_da_04",
+      "expected_statistics": {"中位数 (P50)": 1504, "P90 分位数": 2019.7},
       "intent_type": "deep_analysis",
       "category": "分位数统计",
       "question": "统计各 biz_month 的 订单数 中位数与分位数分布",
@@ -388,6 +392,7 @@
     },
     {
       "id": "uci_da_05",
+      "expected_statistics": {"占比(%)": 90.24},
       "intent_type": "deep_analysis",
       "category": "帕累托二八分析",
       "question": "按 country 统计 订单数 并执行帕累托集中度分析",
@@ -400,6 +405,7 @@
     },
     {
       "id": "uci_da_06",
+      "expected_statistics": {"中位数 (P50)": 5007, "P90 分位数": 110399.1},
       "intent_type": "deep_analysis",
       "category": "分位数统计",
       "question": "按 country 统计 总件数 并查看分位数分布",

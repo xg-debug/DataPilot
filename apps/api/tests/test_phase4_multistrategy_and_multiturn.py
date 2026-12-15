@@ -215,7 +215,7 @@ def test_s2_plan_first_join_window_fanout_and_unapproved_join_guard_p4_01(
         json={"dataset_id": ds_id, "title": "S2关联与窗口排名"},
     ).json()["id"]
 
-    # 1. Window + JOIN query routes internally to S2 Plan-First & persists construction_plan artifact
+    # 1. Window + JOIN query uses the shared SQL path & persists construction_plan artifact
     captured_prompts: List[Dict[str, Any]] = []
 
     class _S2WindowLLM:
@@ -283,12 +283,12 @@ def test_s2_plan_first_join_window_fanout_and_unapproved_join_guard_p4_01(
     assert ev["preview_rows"][0]["total_amt"] == 300
     assert ev["preview_rows"][0]["rnk"] == 1
 
-    # Verify internal audit recorded S2 and construction_plan
+    # Verify internal audit recorded SQL and construction_plan
     exec_row = db_session.scalar(
         select(QueryExecution).where(QueryExecution.attempt_id == uuid.UUID(ev["attempt_id"]))
     )
     assert exec_row is not None
-    assert exec_row.strategy == "S2"
+    assert exec_row.strategy == "S1"
     assert exec_row.strategy_artifact_json is not None
     assert exec_row.strategy_artifact_json["construction_plan"]["uses_window"] is True
 
@@ -362,7 +362,7 @@ def test_s3_divide_and_conquer_dag_and_cte_synthesis_p4_02(
         validate_subtask_dag(cyclic_dag)
     assert cyc_exc.value.code == ErrorCode.SQL_GENERATION_FAILED
 
-    # End-to-end S3 query through SSE
+    # End-to-end legacy DAG response through SSE
     headers = _register_and_login(client, mail_sender, "p4_s3@example.com")
     meta = _import_multisheet_sales_dataset(client, headers)
     ds_id = meta["dataset_id"]
@@ -428,7 +428,7 @@ def test_s3_divide_and_conquer_dag_and_cte_synthesis_p4_02(
         select(QueryExecution).where(QueryExecution.attempt_id == uuid.UUID(ev["attempt_id"]))
     )
     assert exec_row is not None
-    assert exec_row.strategy == "S3"
+    assert exec_row.strategy == "S1"
     assert exec_row.strategy_artifact_json is not None
     assert len(exec_row.strategy_artifact_json["subtask_dag"]["nodes"]) == 2
 

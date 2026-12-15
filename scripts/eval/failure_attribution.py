@@ -54,15 +54,19 @@ def locate_first_failed_node(
     if case.expected_clarification and trace.result_status != "WAITING_CLARIFICATION":
         return "plan", f"应触发澄清但状态为 {trace.result_status}"
 
-    if result.scores.D5 < 60.0:
+    if result.checks.get("previous_turn") is False:
+        return "plan", "前一轮未通过，无法验证追问继承"
+    if result.checks.get("result") is False:
         if case.expected_rule_required:
             return "retrieval", "未召回或未注入表级必带业务规则（如已完成订单过滤）"
         return "plan", "生成 SQL 与业务语义或预期数值不匹配"
 
-    if result.scores.D6 < 60.0:
+    if result.checks.get("conclusion") is False:
+        return "synthesis", "文字结论缺失或与目标分组、数值不符"
+    if result.scores.D6 < 100.0:
         return "synthesis", "摘要文本数值与底层查询结果不一致（忠实度不足）"
 
-    return "synthesis", "综合加权得分低于及格线"
+    return "synthesis", "回答未满足该题的必要条件"
 
 
 def summarize_node_failures(results: Sequence[CaseEvalResult]) -> dict[str, int]:

@@ -121,7 +121,7 @@ def _collect_indexable_items(
             (
                 "TABLE",
                 str(tbl.id),
-                f"表 {tbl.display_name} {tbl.physical_name}: 字段[{col_summaries}] 指标[{metric_summaries}]",
+                f"表 {tbl.display_name} {tbl.physical_name} {(tbl.comment or '')[:200]}: 字段[{col_summaries}] 指标[{metric_summaries}]",
             )
         )
 
@@ -507,10 +507,11 @@ def hybrid_retrieve(
             (row.target_id, row.content_text, list(row.embedding_json or []), pre_sim)
         )
 
-    # Graceful lexical fallback when embedding API degraded before vectors were synced
-    if not grouped.get("TABLE") and total_tables > 0:
+    # Appended tables must be discoverable immediately, even with a partial vector index.
+    indexed = {(kind, item[0]) for kind, items in grouped.items() for item in items}
+    if any(("TABLE", tid) not in indexed for tid in all_table_ids):
         for t_type, t_id, content in _collect_indexable_items(db, dataset_id=dataset_id):
-            if t_id in allowlists.get(t_type, set()):
+            if (t_type, t_id) not in indexed and t_id in allowlists.get(t_type, set()):
                 grouped.setdefault(t_type, []).append((t_id, content, [], None))
 
     query_grams = _extract_ngrams(question)

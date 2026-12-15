@@ -144,8 +144,9 @@ class S3DivideConquerGenerator:
             '"sql": "WITH ... SELECT ...", "params": {}}.\n'
             "Rules:\n"
             f"1. Synthesize all subtasks into ONE valid {context.dialect} read-only CTE/subquery SQL preserving final_grain.\n"
-            "2. Use ONLY authorized tables, allowed columns, and approved relations.\n"
-            "3. Ensure subtask_dag is acyclic."
+            "2. Use ONLY exact physical table names (tables[].physical_name), allowed columns (columns[].physical_name), and approved relations in trusted_schema.\n"
+            "3. Always apply every active filter rule in trusted_schema.table_rules for any referenced table (e.g. order_status = 'COMPLETED').\n"
+            "4. Ensure subtask_dag is acyclic."
         )
         user_payload: Dict[str, Any] = {
             "question": question,

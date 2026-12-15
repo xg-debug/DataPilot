@@ -19,7 +19,7 @@ class ResolutionType(str, Enum):
 
 class CreateFeedbackRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    execution_id: str
+    execution_id: Optional[str] = None
     feedback_type: Literal["accurate", "inaccurate"]
     reason_type: Optional[str] = None
     comment: Optional[str] = Field(default=None, max_length=2000)

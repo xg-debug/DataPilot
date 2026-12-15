@@ -66,6 +66,10 @@ class BoundedReActAgent:
         self.max_calls_per_batch = max(1, max_calls_per_batch)
         self.trace = ReActToolTrace()
 
+    def model_evidence(self):
+        # Raw example values used for local follow-up matching never enter model prompts.
+        return [item for item in self.trace.evidence_notes if item["tool"] != "get_column_profile"]
+
     def _resolve_authorized_table(self, table_ref: str) -> DatasetTable:
         ref = (table_ref or "").strip()
         ref_low = ref.lower()
@@ -164,6 +168,25 @@ class BoundedReActAgent:
                 "error_code": exc.code,
                 "message": exc.message,
             }
+
+    def profile_counts(self, fid, *, db, attempt_id, mysql_runner):
+        """Inspect cardinality only. Never expose example values to the decision model."""
+        f = self.context.allowed_fields_by_id.get(fid)
+        if not f or f.get("sensitive_risk_reason") or self.context.rules:
+            raise AppError(code=ErrorCode.SQL_NOT_ALLOWED, message="该字段不可探查。", status_code=403)
+        if self.trace.batches_used >= self.max_batches:
+            raise AppError(code=ErrorCode.RESOURCE_LIMIT_EXCEEDED, message="探查次数已达上限。", status_code=429)
+        table = self._resolve_authorized_table(str(f["table_id"]))
+        col = _quote_ident(f["physical_name"], self.context.dialect)
+        source = _qualified_table_sql(table, self.context.dialect)
+        sql = f"SELECT COUNT({col}) AS present_n, COUNT(DISTINCT {col}) AS distinct_n FROM {source}"
+        guard = validate_sql_candidate(sql, {}, self.context, max_rows_limit=1)
+        self.trace.batches_used += 1
+        self.trace.calls.append({"batch": self.trace.batches_used, "tool": "profile_counts", "field_id": fid})
+        out = execute_readonly_sql(db, context=self.context, attempt_id=attempt_id,
+                                   safe_sql=guard.safe_sql, params=guard.params, mysql_runner=mysql_runner)
+        row = out.rows[0] if out.rows else {}
+        return {"field_id": fid, "non_null": row.get("present_n"), "distinct": row.get("distinct_n")}
 
     def get_column_profile(
         self,

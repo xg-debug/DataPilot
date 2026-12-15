@@ -65,6 +65,8 @@ class Settings(BaseSettings):
     mysql_read_timeout_seconds: int = 15
     mysql_allowed_ports_raw: str = Field(default="3306,3307,13306", alias="MYSQL_ALLOWED_PORTS")
     mysql_allow_private_networks: bool = False
+    # Enabled only by the development Compose stack. Zero disables the host alias.
+    mysql_docker_host_port: int = Field(default=0, ge=0, le=65535)
 
     # Dataset CoW version leases & cleanup (P-08 / P2-06)
     dataset_version_lease_ttl_seconds: int = 300

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useLocation, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Alert,
@@ -128,7 +128,7 @@ export function SemanticsPage() {
     '';
 
   const [datasetId, setDatasetId] = useState<string>(initialDs);
-  const [activeTab, setActiveTab] = useState('overview');
+  const [activeTab, setActiveTab] = useState(searchParams.get('tab') === 'relations' ? 'relations' : 'overview');
   const [selectedFieldKeys, setSelectedFieldKeys] = useState<React.Key[]>([]);
   const [exampleFilter, setExampleFilter] = useState<'ALL' | 'PENDING' | 'ACTIVE'>('ALL');
 
@@ -1038,6 +1038,16 @@ export function SemanticsPage() {
               label: `表关系 (${dsRelations.length})`,
               children: (
                 <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+                  {tables.length > 1 && (
+                    <Space wrap>
+                      <Text type="secondary">
+                        {dsRelations.length
+                          ? '请核对关联键和一对多方向。跨表问数只使用已启用的关系。'
+                          : '请选择两张表并指定关联字段，核对后启用关系即可跨表问数。'}
+                      </Text>
+                      <Link to={`/datasets/${activeDsId}`}>查看数据集</Link>
+                    </Space>
+                  )}
                   <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
                     <Button
                       type="primary"

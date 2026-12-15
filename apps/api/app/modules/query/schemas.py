@@ -48,6 +48,18 @@ class OrderBySpec(BaseModel):
     direction: Literal["asc", "desc"] = "desc"
 
 
+class MetricCalculation(BaseModel):
+    """A display target is applied after aggregation, never to the denominator."""
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    operation: Literal["group", "rank", "cumulative", "share"]
+    metric: str = Field(min_length=1, max_length=200)
+    dimension: str = Field(min_length=1, max_length=200)
+    partition: Optional[str] = None
+    focus: str | float | int | None = None
+    top_n: Optional[int] = Field(default=None, ge=1, le=10000)
+    output: Optional[str] = Field(default=None, pattern=r"^[a-zA-Z][a-zA-Z0-9_]{0,48}$")
+
+
 class ResolvedQueryPlan(BaseModel):
     """Canonical structured QueryPlan aligned with SDD V1.2 §5.2."""
 
@@ -57,6 +69,7 @@ class ResolvedQueryPlan(BaseModel):
     execution_domain_id: str
     query_type: Literal["aggregation", "detail", "trend", "comparison"]
     base_table_id: str
+    calculation: Optional[MetricCalculation] = None
     metric_refs: List[MetricRef] = Field(default_factory=list)
     dimensions: List[DimensionRef] = Field(default_factory=list)
     filters: List[FilterCondition] = Field(default_factory=list)
@@ -169,6 +182,9 @@ class QueryStreamRequest(BaseModel):
     base_plan_version: Optional[int] = None
     client_request_id: str = Field(..., min_length=8, max_length=128)
     plan_patch: Optional[PlanPatch] = None
+    live_updates: bool = False
+    table_ids: List[str] = Field(default_factory=list, max_length=100)
+    analysis_mode: Literal['auto', 'attribution', 'pareto', 'quantile'] = 'auto'
 
 
 class ClarifyRequest(BaseModel):

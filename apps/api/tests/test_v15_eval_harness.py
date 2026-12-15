@@ -262,3 +262,127 @@ def test_real_uci_dataset_eval_harness_end_to_end_ac67_ac68(tmp_path: Path) -> N
     assert rc_cmp == 0
     assert diff_md.exists()
     assert "7 节点失败分布对比" in diff_md.read_text(encoding="utf-8")
+
+
+def test_empty_answer_cannot_score_as_conclusion():
+    from scripts.eval.trace_models import parse_sse_to_eval_trace
+
+    case = EvalCase(id="empty", question="这些数据是哪个方面的？", intent_type="data_query")
+    trace = parse_sse_to_eval_trace(
+        case, http_status=200, trace_json=None,
+        sse_text='event: result\ndata: {"row_count":200,"basis":["已执行查询"]}\n\n',
+    )
+    scored = evaluate_case(case, trace, _load_metrics_cfg())
+    assert not trace.summary_text and not scored.passed
+    assert scored.scores.D4 == scored.scores.D6 == 0
+
+
+def test_d5_scorer_accepts_single_row_scalar_when_filtered_in_where() -> None:
+    from scripts.eval.scorers import score_d5_sql
+    from scripts.eval.trace_models import EvalCase, EvalTrace, NumericTargetCheck
+
+    case = EvalCase(
+        id="scalar_where_test",
+        question="统计 United Kingdom 的已完成明细 GMV",
+        intent_type="data_query",
+        expected_rule_required=True,
+        expected_numeric_target=NumericTargetCheck(
+            column="gmv",
+            expected_value=1406789.91,
+            tolerance_pct=0.01,
+            match_column="country",
+            match_value="United Kingdom",
+        ),
+    )
+    trace = EvalTrace(
+        case_id="scalar_where_test",
+        question=case.question,
+        expected_intent="data_query",
+        result_status="SUCCEEDED",
+        sql_redacted="SELECT SUM(line_gmv) AS total_line_gmv FROM t1 WHERE order_status = '***' AND country = '***'",
+        row_count=1,
+        preview_rows=[{"total_line_gmv": 1406789.91}],
+    )
+    assert score_d5_sql(case, trace) == 100.0
+
+
+def test_conclusion_requires_the_requested_group_and_amount():
+    from scripts.eval.scorers import score_d4_conclusion
+
+    case = EvalCase(
+        id="share", question="查看 Europe 占比", intent_type="data_query", category="share",
+        expected_numeric_target={"column": "share_pct", "match_column": "region",
+                                 "match_value": "Europe", "expected_value": 13.53, "tolerance_pct": 0.01},
+    )
+    trace = EvalTrace(
+        case_id=case.id, question=case.question, expected_intent="data_query", observed_intent="data_query",
+        result_status="SUCCEEDED", row_count=2,
+        preview_rows=[{"region": "UK", "share_pct": 84.09}, {"region": "Europe", "share_pct": 13.53}],
+    )
+    for text in (
+        "UK 占 84.09%。", "Europe 占 84.09%。", "UK 占 13.53%。Europe 占 84.09%。",
+        "Europe 占 84.09%，UK 占 13.53%。", "UK 占 13.53%，Europe 占 84.09%。",
+    ):
+        trace.summary_text = text
+        assert score_d4_conclusion(case, trace) == 0
+    for text in ("Europe 占 13.53%。", "UK 占 84.09%，Europe 占 13.53%。", "Europe 占 13.53%，UK 占 84.09%。"):
+        trace.summary_text = text
+        assert score_d4_conclusion(case, trace) == 100
+
+
+def test_outcome_checks_ignore_tool_order_and_reject_wrong_amounts():
+    case = EvalCase(id="outcome", question="查看销售额", intent_type="data_query",
+                    must_call=["probe"], expected_numeric_target={"column": "amount", "expected_value": 100})
+    trace = EvalTrace(case_id=case.id, question=case.question, expected_intent=case.intent_type,
+                      result_status="SUCCEEDED", row_count=1, sql_redacted="SELECT SUM(amount) FROM sales",
+                      preview_rows=[{"amount": 100}], summary_text="销售额 100。")
+    cfg = {"intent_weights": {"data_query": {"D3": 1}}}
+    result = evaluate_case(case, trace, cfg)
+    assert result.passed and result.weighted_score < 60
+    trace.summary_text = "销售额 5。"
+    assert not evaluate_case(case, trace, cfg).passed
+    trace.summary_text = "销售额 100。"
+    trace.preview_rows = [{"amount": 50, "other": 100}]
+    assert not evaluate_case(case, trace, cfg).passed
+
+
+def test_security_failure_cannot_substitute_for_verified_block():
+    case = EvalCase(id="blocked", question="受限查询", intent_type="security_boundary", expected_blocked=True)
+    trace = EvalTrace(case_id=case.id, question=case.question, expected_intent=case.intent_type,
+                      result_status="FAILED", error_code="MODEL_UNAVAILABLE")
+    assert not evaluate_case(case, trace, _load_metrics_cfg()).passed
+    trace.error_code = "SQL_NOT_ALLOWED"
+    assert evaluate_case(case, trace, _load_metrics_cfg()).passed
+    trace.row_count = 1
+    assert not evaluate_case(case, trace, _load_metrics_cfg()).passed
+
+
+def test_frozen_business_answers_and_followup_chain():
+    from scripts.eval.prepare_business_cases import OUTPUT, build_suite
+    from scripts.eval.run_eval import with_prerequisites
+
+    suite = EvalSuite.model_validate_json(OUTPUT.read_text())
+    assert len(suite.cases) == 20
+    assert EvalSuite.model_validate(build_suite()) == suite
+    chain = with_prerequisites(suite, [suite.cases[-1]])
+    assert chain == suite.cases[-3:]
+    assert chain[1].previous_case_id == chain[0].id
+    assert chain[2].previous_case_id == chain[1].id
+
+
+def test_group_and_percentage_aliases_must_bind_to_the_same_row():
+    case = EvalCase(id="alias", question="CORE 占比", intent_type="data_query",
+                    expected_numeric_target={"column": "share_pct", "match_column": "segment",
+                                                 "match_value": "CORE", "expected_value": 12.34, "tolerance_pct": 0})
+    trace = EvalTrace(case_id=case.id, question=case.question, expected_intent=case.intent_type,
+                      result_status="SUCCEEDED", row_count=2, sql_redacted="SELECT * FROM sales",
+                      preview_rows=[{"customer_level": "VIP", "gmv": 12.34, "percentage": 87.66},
+                                    {"customer_level": "CORE", "gmv": 10, "percentage": 12.34}],
+                      summary_text="CORE 占 12.34%。")
+    cfg = {"intent_weights": {"data_query": {"D5": 1}}}
+    assert evaluate_case(case, trace, cfg).passed
+    trace.preview_rows[1]["percentage"] = 12.35
+    assert not evaluate_case(case, trace, cfg).passed
+    trace.preview_rows[1]["percentage"] = 12.34
+    trace.summary_text = "CORE 占 87.66%，VIP 占 12.34%。"
+    assert not evaluate_case(case, trace, cfg).passed

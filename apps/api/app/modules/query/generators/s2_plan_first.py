@@ -135,9 +135,11 @@ class S2PlanFirstGenerator:
             '[{"step_id": "s1", "kind": "read|filter|join|aggregate|window|cte|sort|limit", '
             '"description": "...", "target_tables": []}]}, "sql": "SELECT ...", "params": {}}.\n'
             "Rules:\n"
-            "1. Only use authorized tables, allowed columns, and approved relations in trusted_schema.\n"
-            "2. Preserve join grain (pre-aggregate child tables in CTEs before joining 1:N to avoid fanout).\n"
-            f"3. Emit a single valid {context.dialect} read-only SELECT or WITH CTE statement only."
+            "1. Use ONLY exact physical table names (tables[].physical_name), allowed columns (columns[].physical_name), and approved join_keys in trusted_schema.relations.\n"
+            "2. Always apply every active filter rule in trusted_schema.table_rules for any referenced table (e.g. order_status = 'COMPLETED').\n"
+            "3. Preserve join grain (pre-aggregate child tables in CTEs before joining 1:N to avoid fanout).\n"
+            "4. When filtering a specific entity/group alongside window functions (RANK, ROW_NUMBER, SUM() OVER), compute aggregates and window functions inside a CTE first and filter in the outer SELECT (never filter inside HAVING before OVER()).\n"
+            f"5. Emit a single valid {context.dialect} read-only SELECT or WITH CTE statement only."
         )
         user_payload: Dict[str, Any] = {
             "question": question,

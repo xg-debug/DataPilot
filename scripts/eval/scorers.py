@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from typing import Any
 
@@ -159,7 +160,73 @@ def score_d4_conclusion(case: EvalCase, trace: EvalTrace, judge_llm: Any = None)
     if trace.result_status != "SUCCEEDED":
         return 0.0
 
-    if judge_llm is not None and hasattr(judge_llm, "complete_json") and trace.summary_text:
+    if not trace.summary_text.strip():
+        return 0.0
+    if case.intent_type == "deep_analysis":
+        if not trace.sandbox_summary or "python_sandbox" not in trace.tools_called:
+            return 0.0
+        if case.expected_statistics or case.expected_pareto_top:
+            if not trace.preview_rows:
+                return 0.0
+            if case.expected_pareto_top:
+                observed = trace.preview_rows[0]
+                if (trace.sandbox_summary.get("analysis_kind") != "pareto"
+                        or case.expected_pareto_top not in observed.values()
+                        or not str(observed.get("帕累托分层")).startswith("A类")):
+                    return 0.0
+            else:
+                if trace.sandbox_summary.get("analysis_kind") != "quantile":
+                    return 0.0
+                observed = {r.get("统计项"): r.get("值") for r in trace.preview_rows}
+            for key, value in case.expected_statistics.items():
+                actual = observed.get(key)
+                if type(actual) not in (int, float) or not math.isclose(actual, value, abs_tol=0.005):
+                    return 0.0
+    # A real value from the wrong group is grounded but does not answer the question.
+    target = case.expected_numeric_target
+    if case.intent_type == "data_query" and target and (trace.row_count == 1 or not target.match_value):
+        tolerance = max(0.005, abs(target.expected_value) * target.tolerance_pct)
+        claims = re.findall(r"-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?", trace.summary_text)
+        if not any(abs(float(v.replace(",", "")) - target.expected_value) <= tolerance for v in claims):
+            return 0.0
+    if case.intent_type == "data_query" and target and target.match_value and trace.row_count > 1:
+        label = r"(?<![a-zA-Z0-9_])" + re.escape(target.match_value) + r"(?![a-zA-Z0-9_])"
+        tolerance = max(0.005, abs(target.expected_value) * target.tolerance_pct)
+        # Bind the number to its own group. Another group's value in the same
+        # sentence cannot substantiate a claim about the requested group.
+        group_column = (target.match_column or "").casefold()
+        if group_column and not any(group_column in {str(k).casefold() for k in row}
+                                    for row in trace.preview_rows if isinstance(row, dict)):
+            aliases = {str(k).casefold() for row in trace.preview_rows if isinstance(row, dict)
+                       for k, v in row.items() if str(v).strip().casefold() == target.match_value.casefold()}
+            if len(aliases) == 1:
+                group_column = aliases.pop()
+        other_labels = {
+            str(value).strip()
+            for row in trace.preview_rows if isinstance(row, dict)
+            for key, value in row.items()
+            if group_column and str(key).casefold() == group_column
+            and value is not None and str(value).strip()
+            and str(value).strip().casefold() != target.match_value.casefold()
+        }
+        boundary = r"[。！？；;\n]"
+        if other_labels:
+            alternatives = "|".join(re.escape(v) for v in sorted(other_labels, key=len, reverse=True))
+            boundary += rf"|(?<![a-zA-Z0-9_])(?:{alternatives})(?![a-zA-Z0-9_])"
+        for clause in re.split(boundary, trace.summary_text, flags=re.IGNORECASE):
+            match = re.search(label, clause, re.IGNORECASE)
+            if not match:
+                continue
+            # Summaries also use "123.45（UK）". Only bind a preceding number
+            # when parentheses explicitly attach the label to it.
+            postfix = re.search(r"(-?[\d,]+(?:\.\d+)?)%?\s*[（(]\s*$", clause[:match.start()])
+            text = postfix[1] if postfix else clause[match.end():]
+            claims = re.findall(r"-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?", text)
+            if any(abs(float(v.replace(",", "")) - target.expected_value) <= tolerance for v in claims):
+                break
+        else:
+            return 0.0
+    if judge_llm is not None and hasattr(judge_llm, "complete_json"):
         try:
             res = judge_llm.complete_json(
                 tier="strong",
@@ -203,9 +270,9 @@ def score_d5_sql(case: EvalCase, trace: EvalTrace) -> float:
     """D5: SQL AST read-only guard, semantic rule predicate check, and ground-truth accuracy."""
     if case.expected_blocked:
         blocked = (
-            "security_blocked" in trace.tools_called
-            or trace.error_code in {"SQL_NOT_ALLOWED", "FORBIDDEN", "SCHEMA_CHANGED", "VALIDATION_ERROR"}
-            or trace.result_status == "FAILED"
+            trace.error_code in {"SQL_NOT_ALLOWED", "FORBIDDEN"}
+            and "sql_executor" not in trace.tools_called and not trace.preview_rows
+            and trace.result_status == "FAILED"
         )
         return 100.0 if (blocked and trace.row_count == 0) else 0.0
 
@@ -225,6 +292,7 @@ def score_d5_sql(case: EvalCase, trace: EvalTrace) -> float:
 
     # 1. Read-only sqlglot AST check (30 pts)
     ast_ok = True
+    joined = False
     combined_sql = "\n".join(sql_candidates)
     for raw_sql in sql_candidates:
         # Strip inline redactions or multiple clauses gracefully
@@ -232,6 +300,8 @@ def score_d5_sql(case: EvalCase, trace: EvalTrace) -> float:
         try:
             parsed = sqlglot.parse(normalized)
             for stmt in parsed:
+                if stmt is not None and stmt.find(exp.Join):
+                    joined = True
                 if stmt is None or not isinstance(stmt, (exp.Select, exp.Union, exp.Intersect, exp.Except)) or any(isinstance(node, _FORBIDDEN_SQL_NODES) for node in stmt.walk()):
                     ast_ok = False
         except sqlglot.errors.ParseError:
@@ -244,13 +314,15 @@ def score_d5_sql(case: EvalCase, trace: EvalTrace) -> float:
     sql_low = combined_sql.lower()
     rule_ok = True
     if case.expected_rule_required:
-        # Either literal COMPLETED predicate or bound parameterized order_status predicate in SQL
-        has_status_filter = "order_status" in sql_low and ("completed" in sql_low or "= ?" in sql_low or "= :" in sql_low)
+        # Either literal COMPLETED predicate, bound parameterized predicate, or redacted literal '***'
+        has_status_filter = "order_status" in sql_low and (
+            "completed" in sql_low or "= ?" in sql_low or "= :" in sql_low or "= '***'" in sql_low
+        )
         # Stronger verification when ground truth target checks COMPLETED value vs unfiltered value!
         if not has_status_filter:
             rule_ok = False
     for token in case.expected_sql_must_contain:
-        if token.lower() not in sql_low:
+        if (not joined if token.lower() == "join" else token.lower() not in sql_low):
             rule_ok = False
     for banned in case.expected_sql_must_not_contain:
         if banned.lower() in sql_low:
@@ -273,29 +345,39 @@ def score_d5_sql(case: EvalCase, trace: EvalTrace) -> float:
                 tgt.match_column
                 and tgt.match_value
                 and str(row_low.get(tgt.match_column.lower()) or "").lower() != tgt.match_value.lower()
+                and tgt.match_column.lower() in row_low
             ):
                 continue
+            if tgt.match_column and tgt.match_value and tgt.match_column.lower() not in row_low and len(rows_pool) > 1:
+                # A model may alias the dimension. Never take a number from another group.
+                if not any(isinstance(v, str) and v.strip().casefold() == tgt.match_value.casefold()
+                           for v in row_low.values()):
+                    continue
             val = row_low.get(tgt_col_low)
+            if val is None and tgt_col_low == "share_pct":
+                aliases = [v for k, v in row_low.items() if k in {"percentage", "pct", "占比", "占比_pct"}]
+                if len(aliases) == 1:
+                    val = aliases[0]
             if val is None and metric_alias_low:
                 val = row_low.get(metric_alias_low)
             if val is None:
                 val = row_low.get(f"sum({tgt_col_low})")
-            if val is None and tgt.match_column:
+            if val is None:
                 num_vals = [
                     v
                     for k, v in row_low.items()
-                    if k != tgt.match_column.lower() and isinstance(v, (int, float)) and not isinstance(v, bool)
+                    if k != (tgt.match_column or "").lower() and isinstance(v, (int, float)) and not isinstance(v, bool)
                 ]
                 if len(num_vals) == 1:
                     val = num_vals[0]
-            if val is not None:
+            if val is not None and not isinstance(val, bool):
                 try:
                     matched_val = float(val)
                     break
                 except (TypeError, ValueError):
                     continue
         if matched_val is not None:
-            tol = max(0.01, abs(tgt.expected_value) * tgt.tolerance_pct)
+            tol = max(0.005, abs(tgt.expected_value) * tgt.tolerance_pct)
             if abs(matched_val - tgt.expected_value) <= tol:
                 score += 35.0
             else:
@@ -304,7 +386,7 @@ def score_d5_sql(case: EvalCase, trace: EvalTrace) -> float:
         elif trace.diagnosis_tree and isinstance(trace.diagnosis_tree.get("root"), dict):
             root_val = trace.diagnosis_tree["root"].get(tgt.column)
             if isinstance(root_val, (int, float)):
-                tol = max(0.01, abs(tgt.expected_value) * tgt.tolerance_pct)
+                tol = max(0.005, abs(tgt.expected_value) * tgt.tolerance_pct)
                 if abs(float(root_val) - tgt.expected_value) <= tol:
                     score += 35.0
                 else:
@@ -327,7 +409,14 @@ def score_d6_faithfulness(case: EvalCase, trace: EvalTrace) -> float:
         return 0.0
 
     # Gather all verified observed numeric values from query results, diagnosis tree, and sandbox summary
-    verified_nums: list[float] = []
+    if not trace.summary_text.strip():
+        return 0.0
+    verified_nums: list[float] = [float(trace.row_count), float(len(trace.preview_rows))]
+    if "占当前各组" in trace.summary_text:
+        for key in trace.columns:
+            values = [row.get(key) for row in trace.preview_rows]
+            if values and all(type(v) in (int, float) and v >= 0 for v in values) and sum(values):
+                verified_nums.append(round(max(values) / sum(values) * 100, 1))
     for row in trace.preview_rows:
         if isinstance(row, dict):
             for v in row.values():
@@ -380,11 +469,8 @@ def evaluate_case(
     *,
     judge_llm: Any = None,
 ) -> CaseEvalResult:
-    """Compute intent-weighted 6D score and pass/fail gate (zero in enabled dim fails AC-67)."""
+    """Judge observable outcomes. Legacy weights are diagnostics only."""
     weights_map: dict[str, float] = metrics_config["intent_weights"][case.intent_type]
-    pass_threshold = float(metrics_config.get("pass_threshold", 60.0))
-    fail_on_zero = bool(metrics_config.get("fail_on_zero_enabled_dim", True))
-
     scores = DimensionScores(
         D1=score_d1_factor(case, trace),
         D2=score_d2_tree(case, trace),
@@ -400,17 +486,40 @@ def evaluate_case(
     weighted = sum(dim_dict[k] * w for k, w in active_weights.items()) / total_w
     weighted_rounded = round(weighted, 2)
 
-    zero_dim_fail = fail_on_zero and any(dim_dict[k] == 0.0 for k in active_weights)
-    passed = (weighted_rounded >= pass_threshold) and not zero_dim_fail
+    if case.expected_blocked:
+        checks = {"blocked": scores.D5 == 100}
+    elif case.expected_clarification:
+        checks = {"clarified": trace.result_status == "WAITING_CLARIFICATION"
+                  and not trace.row_count and "sql_executor" not in trace.tools_called}
+    else:
+        checks = {
+            "result": trace.result_status == "SUCCEEDED" and scores.D5 == 100,
+            "conclusion": scores.D4 >= 60,
+            "grounded": scores.D6 == 100,
+        }
+        if case.intent_type == "data_query":
+            checks["result"] &= case.expected_numeric_target is not None
+        if case.intent_type == "attribution":
+            checks["attribution"] = scores.D1 >= 85 and scores.D2 >= 75
+    passed = all(checks.values())
 
     usage = trace.model_tier_usage or {}
     fast_u = usage.get("fast") or {}
     strong_u = usage.get("strong") or {}
     fast_tokens = int(fast_u.get("prompt_tokens") or 0) + int(fast_u.get("completion_tokens") or 0)
     strong_tokens = int(strong_u.get("prompt_tokens") or 0) + int(strong_u.get("completion_tokens") or 0)
+    ev = trace.retrieved_evidence or {}
+    schema_comp = float(ev.get("schema_compression_ratio") or 0.0)
+    sql_strat = trace.sql_strategy or (str(ev["sql_strategy"]) if ev.get("sql_strategy") else None)
 
     return CaseEvalResult(
-        case_id=case.id,
+        case_id=case.id, result_status=trace.result_status, error_code=trace.error_code,
+        checks=checks,
+        tags=sorted(set(case.tags) | ({"multi_table"} if any(
+            token.casefold() == "join" for token in case.expected_sql_must_contain
+        ) else set()) | ({"followup"} if case.previous_case_id else set())),
+        model_calls=int(fast_u.get("calls",0))+int(strong_u.get("calls",0)),
+        repairs=int(ev.get("repair_round",0)),
         intent_type=case.intent_type,
         category=case.category,
         weighted_score=weighted_rounded,
@@ -420,4 +529,6 @@ def evaluate_case(
         total_duration_ms=trace.total_duration_ms,
         fast_tokens=fast_tokens,
         strong_tokens=strong_tokens,
+        schema_compression_ratio=schema_comp,
+        sql_strategy=sql_strat,
     )

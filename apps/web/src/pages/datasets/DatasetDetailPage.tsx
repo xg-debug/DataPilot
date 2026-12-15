@@ -1,3 +1,4 @@
+import { TableScope } from '../../components/TableScope';
 import { useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -181,6 +182,7 @@ export function DatasetDetailPage() {
             >
               语义管理
             </Button>
+            {dataset.source_type === 'MYSQL' && <TableScope dataset={dataset} />}
             {dataset.source_type === 'MYSQL' ? (
               <Button
                 icon={<ReloadOutlined />}

@@ -10,15 +10,15 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Protocol
 
 import pymysql
 from fastapi import status
-from sqlalchemy import select, text
+from sqlalchemy import text
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
 from app.core.crypto import decrypt_secret
 from app.core.errors import AppError, ErrorCode
-from app.modules.datasets.models import Datasource
 from app.modules.datasets.mysql_inspector import validate_mysql_target
+from app.modules.datasets.service import get_owned_datasource
 from app.modules.datasets.versioning import acquire_version_lease, release_version_lease
 
 if TYPE_CHECKING:
@@ -83,12 +83,12 @@ class PyMySQLQueryRunner:
         params: Dict[str, Any],
         timeout_seconds: int,
     ) -> ExecutionOutput:
-        validate_mysql_target(host, port, self._settings)
+        target_ip = validate_mysql_target(host, port, self._settings)
         started = time.monotonic()
         conn = None
         try:
             conn = pymysql.connect(
-                host=host,
+                host=target_ip,
                 port=port,
                 user=username,
                 password=password,
@@ -100,8 +100,7 @@ class PyMySQLQueryRunner:
                 cursorclass=pymysql.cursors.DictCursor,
             )
             with conn.cursor() as cur:
-                with contextlib.suppress(pymysql.MySQLError):
-                    cur.execute("SET SESSION TRANSACTION READ ONLY")
+                cur.execute("SET SESSION TRANSACTION READ ONLY")
                 cur.execute(_convert_named_params_for_pymysql(sql_text), params)
                 cols = [desc[0] for desc in (cur.description or [])]
                 fetched = cur.fetchall()
@@ -111,9 +110,11 @@ class PyMySQLQueryRunner:
                 rows=rows,
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
-        except pymysql.err.OperationalError as exc:
+        except pymysql.MySQLError as exc:
             err_str = str(exc).lower()
-            if "timeout" in err_str or "max_execution_time" in err_str or exc.args[0] in {2013, 3024}:
+            if "timeout" in err_str or "max_execution_time" in err_str or (
+                exc.args and exc.args[0] in {2013, 3024}
+            ):
                 raise AppError(
                     code=ErrorCode.QUERY_TIMEOUT,
                     message="MySQL 查询执行超时，请缩小查询范围或增加筛选条件后重试。",
@@ -121,7 +122,7 @@ class PyMySQLQueryRunner:
                 ) from exc
             raise AppError(
                 code=ErrorCode.SQL_GENERATION_FAILED,
-                message=f"MySQL 查询执行失败: {exc}",
+                message="MySQL 查询执行失败，请检查只读权限和连接配置。",
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             ) from exc
         finally:
@@ -149,13 +150,7 @@ def execute_readonly_sql(
     dataset = context.dataset
 
     if dataset.source_type == "MYSQL":
-        ds = db.scalar(select(Datasource).where(Datasource.id == dataset.datasource_id))
-        if ds is None:
-            raise AppError(
-                code=ErrorCode.DATASET_NOT_FOUND,
-                message="关联的 MySQL 数据源不存在。",
-                status_code=status.HTTP_404_NOT_FOUND,
-            )
+        ds = get_owned_datasource(db, dataset.owner_id, str(dataset.datasource_id))
         password = decrypt_secret(ds.config_ciphertext)
         return mysql_runner.execute_query(
             host=ds.host,

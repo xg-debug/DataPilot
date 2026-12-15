@@ -97,6 +97,7 @@ export interface MysqlAvailableTableDto {
   comment?: string;
   column_count: number;
   columns?: MysqlTableColumnPreview[];
+  foreign_keys?: Array<{ target_table: string; columns: string[]; target_columns: string[] }>;
 }
 
 export interface PreviewColumnDto {
@@ -230,4 +231,11 @@ export function refreshDatasetSchema(datasetId: string) {
     `/datasets/${encodeURIComponent(datasetId)}/refresh`,
     { method: 'POST' }
   );
+}
+
+export function addMysqlTables(datasetId: string, selectedTables: string[]) {
+  return apiFetch<DatasetDto>(`/datasets/${encodeURIComponent(datasetId)}/tables`, {
+    method: 'POST',
+    body: JSON.stringify({ selected_tables: selectedTables }),
+  });
 }

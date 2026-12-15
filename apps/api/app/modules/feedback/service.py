@@ -91,17 +91,22 @@ def create_feedback(
             status_code=status.HTTP_404_NOT_FOUND,
         )
 
-    eid = parse_uuid(payload.execution_id, ErrorCode.NOT_FOUND, "查询执行记录不存在。")
-    exec_row = db.scalar(
-        select(QueryExecution)
-        .join(QueryAttempt, QueryExecution.attempt_id == QueryAttempt.id)
-        .where(
-            QueryExecution.id == eid,
-            QueryAttempt.turn_id == turn.id,
-            QueryAttempt.owner_id == owner_id,
+    exec_row = None
+    text_only = (turn.answer_json or {}).get("kind") in {
+        "overview", "definition", "suggestions", "interpret", "explore",
+    }
+    if payload.execution_id is not None:
+        eid = parse_uuid(payload.execution_id, ErrorCode.NOT_FOUND, "查询执行记录不存在。")
+        exec_row = db.scalar(
+            select(QueryExecution)
+            .join(QueryAttempt, QueryExecution.attempt_id == QueryAttempt.id)
+            .where(
+                QueryExecution.id == eid,
+                QueryAttempt.turn_id == turn.id,
+                QueryAttempt.owner_id == owner_id,
+            )
         )
-    )
-    if exec_row is None:
+    if exec_row is None and (not text_only or payload.execution_id is not None):
         raise AppError(
             code=ErrorCode.NOT_FOUND,
             message="查询执行记录不存在或不属于该轮次。",
@@ -109,7 +114,7 @@ def create_feedback(
         )
 
     plan_ver = None
-    if exec_row.plan_version_id:
+    if exec_row and exec_row.plan_version_id:
         plan_ver = db.scalar(
             select(QueryPlanVersion).where(QueryPlanVersion.id == exec_row.plan_version_id)
         )
@@ -126,7 +131,7 @@ def create_feedback(
         dataset_id=turn.dataset_id,
         session_id=turn.session_id,
         turn_id=turn.id,
-        execution_id=exec_row.id,
+        execution_id=exec_row.id if exec_row else None,
         plan_version_id=plan_ver.id if plan_ver else None,
         feedback_type=payload.feedback_type,
         reason_type=payload.reason_type,
@@ -150,7 +155,7 @@ def create_feedback(
         fb,
         dataset_name=ds.name if ds else None,
         question=turn.question,
-        sql_redacted=exec_row.sql_redacted,
+        sql_redacted=exec_row.sql_redacted if exec_row else None,
     )
 
 

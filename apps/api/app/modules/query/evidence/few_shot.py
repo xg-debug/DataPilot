@@ -26,6 +26,7 @@ def retrieve_few_shot_examples(
     top_k: Optional[int] = None,
     owner_id: Optional[uuid.UUID] = None,
     embedding_client: Optional[EmbeddingClient] = None,
+    cached_scores: Optional[Dict[str, float]] = None,
 ) -> List[Dict[str, Any]]:
     """Retrieve strictly human-confirmed ACTIVE SQL examples via RRF hybrid search or lexical fallback (AC-36/55/61/63)."""
     settings = get_settings()
@@ -43,8 +44,8 @@ def retrieve_few_shot_examples(
     if not candidates:
         return []
 
-    rrf_scores: Dict[str, float] = {}
-    if owner_id is not None:
+    rrf_scores = dict(cached_scores or {})
+    if owner_id is not None and cached_scores is None:
         retrieved = hybrid_retrieve(
             db,
             owner_id=owner_id,

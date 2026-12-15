@@ -10,6 +10,7 @@ from sqlalchemy import event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.core.config import get_settings
 from app.core.database import Base, create_db_engine, get_db
 from app.core.rate_limit import InMemoryRateLimiter, get_rate_limiter
 from app.core.storage import InMemoryObjectStorage, get_object_storage
@@ -24,6 +25,15 @@ from app.modules.query.concurrency import QueryConcurrencyManager, get_concurren
 from app.modules.query.execution.executor import get_mysql_query_runner
 from app.modules.semantics import models as _semantic_models  # noqa: F401
 from app.modules.workers.events import InMemoryTaskEventBus, get_task_event_bus
+
+
+@pytest.fixture(autouse=True)
+def offline_models(monkeypatch):
+    """Keep routine tests independent of developer credentials, including subprocesses."""
+    settings = get_settings()
+    for key in ("llm_api_base", "llm_api_key", "embedding_api_base", "embedding_api_key"):
+        monkeypatch.setenv(key.upper(), "")
+        monkeypatch.setattr(settings, key, "")
 
 
 @pytest.fixture()

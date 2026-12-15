@@ -80,6 +80,10 @@ def apply_plan_patch(
         )
 
     plan = base_plan.model_copy(deep=True)
+    if plan.calculation and any(op.op not in {"add_filter", "remove_filter", "replace_filter",
+                                            "replace_time_range", "replace_limit"} for op in patch.operations):
+        raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422,
+                       message="调整计算维度或指标时，请直接提出新的分析问题。")
     basis: List[str] = ["基于结构化 PlanPatch 更新指定分析条件"]
 
     for op_item in patch.operations:

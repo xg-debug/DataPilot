@@ -221,6 +221,37 @@ def _safe_pct_change(base_val: float, curr_val: float) -> Optional[float]:
     return round(((curr_val - base_val) / abs(base_val)) * 100.0, 2)
 
 
+def comparison_periods(question, base=None, current=None, *, inherited=None):
+    """Resolve explicit period values without silently substituting the latest two."""
+    def normalize(text):
+        return re.sub(
+            r"(?<!\d)(\d{4})[年/-](\d{1,2})(?:[月/-](\d{1,2})日?|月)?(?!\d)",
+            lambda m: f"{m[1]}-{int(m[2]):02d}" + (f"-{int(m[3]):02d}" if m[3] else ""),
+            text,
+        )
+    question = normalize(question)
+    base = normalize(base) if base else None
+    current = normalize(current) if current else None
+    tokens = list(dict.fromkeys(re.findall(r"(?<!\d)\d{4}-\d{2}(?:-\d{2})?(?!\d)", question)))
+    if not tokens and inherited and (not base or base == inherited[0]) and (not current or current == inherited[1]):
+        return inherited
+    if len(tokens) == 2 and len(tokens[0]) == len(tokens[1]):
+        first, second = tokens
+        if re.search(re.escape(first) + r"\s*(?:相比|对比|比)\s*" + re.escape(second), question):
+            return second, first
+    if base or current:
+        if (base and current and base != current and len(base) == len(current)
+                and base in question and current in question
+                and (not tokens or set(tokens) == {base, current})):
+            return base, current
+    elif not tokens:
+        return None
+    elif len(tokens) == 2 and len(tokens[0]) == len(tokens[1]):
+        return tuple(sorted(tokens))
+    raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422,
+                   message="请指定两个不同且粒度一致的周期，例如 2025-03 相比 2025-02。")
+
+
 def run_attribution_diagnosis(
     db: Session,
     *,
@@ -232,6 +263,7 @@ def run_attribution_diagnosis(
     intent: IntentPacket,
     mysql_runner: MySQLQueryRunner,
     harness: ExecutionHarness,
+    scope_filters: Sequence[FilterCondition] = (),
     base_period: Optional[str] = None,
     curr_period: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -253,6 +285,24 @@ def run_attribution_diagnosis(
     time_field = _resolve_time_field(metric, context)
     time_col = sa.column(time_field["physical_name"])
     mandatory_flts = _mandatory_filters(metric, context)
+    for flt in scope_filters:
+        if flt not in mandatory_flts:
+            mandatory_flts.append(flt)
+    if any(str(context.allowed_fields_by_id.get(f.field_id, {}).get("table_id")) != table_id
+           for f in mandatory_flts):
+        raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422,
+                       message="当前归因无法完整应用跨表筛选，请使用指标所在表的字段。")
+    if metric.get("aggregation") != "SUM" and metric.get("formula_type") != "RATIO":
+        raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422,
+                       message="该指标不适合按加总方式拆解，请确认指标口径。")
+    requested = comparison_periods(question, base_period or intent.compare_window,
+                                   curr_period or intent.time_window, inherited=intent.inherited_periods)
+    if requested and all(re.fullmatch(r"\d{4}-\d{2}(?:-\d{2})?", x) for x in requested):
+        # Use a single bucket for all rows of the same day/month, including timestamps.
+        time_col = sa.func.substr(sa.cast(time_col, sa.String), 1, len(requested[0]))
+    elif "TIME" in str(time_field.get("data_type")).upper():
+        time_col = sa.func.substr(sa.cast(time_col, sa.String), 1, 10)
+    skipped_dimensions = set()
 
     sql_counter = [0]
     param_seq = [0]
@@ -327,41 +377,22 @@ def run_attribution_diagnosis(
         .order_by(time_col.desc())
         .limit(24)
     )
+    if requested:
+        period_stmt = period_stmt.where(sa.or_(time_col == requested[0], time_col == requested[1]))
     period_stmt = _apply_filters(period_stmt, [])
     period_rows, _, _ = _exec_guarded(period_stmt)
-    raw_periods = [r.get("period_val") for r in period_rows if r.get("period_val") is not None]
-    if len(raw_periods) < 2:
-        raise AppError(
-            code=ErrorCode.VALIDATION_ERROR,
-            message=f"指标「{metric['name']}」仅有不足 2 个统计周期，无法开展环比/跨期波动归因。",
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-        )
-
-    norm_to_raw: Dict[str, Any] = {}
-    ordered_norms: List[str] = []
-    for rp in raw_periods:
-        np = _normalize_period_token(rp)
-        if np and np not in norm_to_raw:
-            norm_to_raw[np] = rp
-            ordered_norms.append(np)
-
-    chosen_curr = curr_period if curr_period in norm_to_raw else None
-    chosen_base = base_period if base_period in norm_to_raw else None
-    if not (chosen_curr and chosen_base):
-        mentioned = [
-            (question.find(np), np)
-            for np in ordered_norms
-            if np in question
-        ]
-        if len(mentioned) >= 2:
-            mentioned.sort(key=lambda item: item[0])
-            # Later/higher period vs earlier/baseline period depending on phrasing; default max as curr, min as base
-            pair_sorted = sorted({m[1] for m in mentioned[:2]})
-            chosen_base, chosen_curr = pair_sorted[0], pair_sorted[1]
-        elif intent.compare_window and len(ordered_norms) >= 2:
-            chosen_curr, chosen_base = ordered_norms[0], ordered_norms[1]
-        else:
-            chosen_curr, chosen_base = ordered_norms[0], ordered_norms[1]
+    norm_to_raw = {_normalize_period_token(row["period_val"]): row["period_val"] for row in period_rows}
+    if requested:
+        chosen_base, chosen_curr = requested
+        missing = [v for v in requested if v not in norm_to_raw]
+        if missing:
+            raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422,
+                           message=f"当前筛选范围缺少 {'、'.join(missing)} 的数据，请核对周期或筛选条件。")
+    elif len(norm_to_raw) >= 2:
+        chosen_curr, chosen_base = list(norm_to_raw)[:2]
+    else:
+        raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422,
+                       message="当前范围不足两个统计周期，无法开展波动归因。")
 
     raw_base_val = norm_to_raw[chosen_base]
     raw_curr_val = norm_to_raw[chosen_curr]
@@ -384,7 +415,10 @@ def run_attribution_diagnosis(
     unique_field_pairs: List[Tuple[str, str]] = []
     seen_fids: set[str] = set()
     for fid in field_ids_needed:
-        if fid not in seen_fids and fid in context.allowed_fields_by_id:
+        if str(context.allowed_fields_by_id.get(fid, {}).get("table_id")) != table_id:
+            raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422,
+                           message="拆解公式中的字段不可用，请核对指标定义。")
+        if fid not in seen_fids:
             seen_fids.add(fid)
             unique_field_pairs.append((fid, str(context.allowed_fields_by_id[fid]["physical_name"])))
 
@@ -426,7 +460,7 @@ def run_attribution_diagnosis(
         )
         stmt = _apply_filters(stmt, extra_filters)
         if group_dim_field is not None:
-            stmt = stmt.group_by(sa.column(group_dim_field["physical_name"])).limit(50)
+            stmt = stmt.group_by(sa.column(group_dim_field["physical_name"])).limit(settings.result_cache_max_rows)
         return _exec_guarded(stmt)
 
     root_rows, root_sql, root_exec_id = _query_period_aggregates([])
@@ -495,7 +529,10 @@ def run_attribution_diagnosis(
         df = context.allowed_fields_by_id[str(rf["denominator_field_id"])]
         bn, bd = base_sums[str(nf["physical_name"])], base_sums[str(df["physical_name"])]
         cn, cd = curr_sums[str(nf["physical_name"])], curr_sums[str(df["physical_name"])]
-        root_base = 0.0 if abs(bd) < 1e-12 else bn / bd
+        if abs(bd) < 1e-12 or abs(cd) < 1e-12:
+            raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422,
+                           message="对比周期的分母为零，无法计算比率变化。")
+        root_base = bn / bd
         root_curr = 0.0 if abs(cd) < 1e-12 else cn / cd
         root_delta = root_curr - root_base
         contribs, factor_method = decompose_ratio_change(bn, bd, cn, cd)
@@ -540,11 +577,18 @@ def run_attribution_diagnosis(
         if factors:
             target_factor_spec = factors[0]
 
+    if factor_nodes and not math.isclose(
+        sum(n["contribution"] for n in factor_nodes), root_delta, rel_tol=1e-5, abs_tol=0.01
+    ):
+        raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422,
+                       message="各因素的贡献合计与指标变化不一致，请核对拆解公式和筛选口径。")
+
     # Step 3: Collect candidate orthogonal dimensions
     candidate_dims: List[Dict[str, str]] = []
     for raw_dim in metric.get("attribution_dimensions") or []:
         fid = str(raw_dim.get("field_id") or "")
-        if fid in context.allowed_fields_by_id:
+        field = context.allowed_fields_by_id.get(fid, {})
+        if str(field.get("table_id")) == table_id and not field.get("sensitive_risk_reason"):
             candidate_dims.append(
                 {
                     "field_id": fid,
@@ -556,7 +600,7 @@ def run_attribution_diagnosis(
     if not candidate_dims:
         numeric_markers = ("INT", "BIGINT", "DECIMAL", "NUMERIC", "FLOAT", "DOUBLE")
         for f in context.allowed_fields_by_table.get(table_id, []):
-            if str(f["id"]) == str(time_field["id"]):
+            if str(f["id"]) == str(time_field["id"]) or f.get("sensitive_risk_reason"):
                 continue
             if any(m in str(f.get("data_type") or "").upper() for m in numeric_markers):
                 continue
@@ -598,7 +642,7 @@ def run_attribution_diagnosis(
         parent_sign_delta: float,
     ) -> List[Dict[str, Any]]:
         nonlocal max_depth_reached
-        if level > max_depth or sql_counter[0] >= max_sqls:
+        if level > max_depth or sql_counter[0] >= max_sqls or abs(parent_sign_delta) < 1e-12:
             return []
         avail_dims = [d for d in candidate_dims if d["field_id"] not in used_dim_ids]
         if not avail_dims:
@@ -615,6 +659,9 @@ def run_attribution_diagnosis(
             rows, dim_sql, dim_exec_id = _query_period_aggregates(
                 parent_extra_filters, group_dim_field=dim_fld
             )
+            if len(rows) >= settings.result_cache_max_rows:
+                skipped_dimensions.add(dim_spec["label"])
+                continue
             if not rows:
                 continue
 
@@ -782,27 +829,25 @@ def run_attribution_diagnosis(
         "children": root_children,
     }
 
-    # Build concise causal summary
+    direction = "上升" if root_delta > 0 else "下降" if root_delta < 0 else "持平"
     summary_parts = [
-        f"{chosen_curr} 相比 {chosen_base}，「{metric['name']}」从 {round(root_base, 2)} 变化至 "
-        f"{round(root_curr, 2)}（变化 {round(root_delta, 2)}"
-        + (f"，{root_delta_pct:+.2f}%" if root_delta_pct is not None else "")
-        + "）。"
+        f"{chosen_curr} 相比 {chosen_base}，{metric['name']}从 {root_base:,.2f} 变为 {root_curr:,.2f}，"
+        + (f"{direction} {abs(root_delta_pct):.2f}%" if root_delta_pct is not None and root_delta else direction)
+        + f"（净变化 {root_delta:+,.2f}）。"
     ]
-    if drill_parent_node is not None:
+    if drill_parent_node is not None and root_delta:
+        top = drill_parent_node
         summary_parts.append(
-            f"因子主因为「{drill_parent_node['label']}」（贡献度 {drill_parent_node['contribution_pct']}%）。"
+            f"「{top['label']}」贡献 {top['contribution']:+,.2f}，占净变化的 {top['contribution_pct']}%。"
         )
-    if drill_children:
-        top_dim_node = drill_children[0]
-        summary_parts.append(
-            f"下钻定位最大异常分支为「{top_dim_node['label']}」（贡献度 {top_dim_node['contribution_pct']}%）。"
-        )
-        if top_dim_node.get("children"):
-            sub_node = top_dim_node["children"][0]
-            summary_parts.append(
-                f"进一步下钻主因为「{sub_node['label']}」（贡献度 {sub_node['contribution_pct']}%）。"
-            )
+        if top["contribution_pct"] > 100:
+            summary_parts.append("其他因素抵消了部分变化，因此贡献占比超过 100%。")
+    if drill_children and root_delta and drill_children[0]["contribution"] * drill_sign > 0:
+        summary_parts.append(f"在已分析的分组中，「{drill_children[0]['label']}」对该项变化的同向贡献最大。")
+    if skipped_dimensions:
+        summary_parts.append("以下维度达到分组上限，未参与比较：" + "、".join(sorted(skipped_dimensions)) + "。")
+    if factor_nodes or drill_children:
+        summary_parts.append("以上为统计分解，实际业务原因仍需结合业务记录验证。")
 
     diagnosis_tree = {
         "metric_id": str(metric["id"]),

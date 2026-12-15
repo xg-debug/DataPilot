@@ -5,15 +5,18 @@ import json
 import re
 from typing import Any, Dict, List
 
+import pytest
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
 
 from app.core.errors import AppError
+from app.main import app
 from app.modules.identity.mailer import InMemoryMailSender
 from app.modules.query.attribution.engine import (
     decompose_multiplicative_change,
     decompose_ratio_change,
 )
+from app.modules.query.generators.s1_direct import get_llm_client
 from app.modules.query.sandbox.runner import run_sandbox_analysis
 
 
@@ -248,7 +251,13 @@ def test_lmdi_and_shapley_zero_boundary_exact_convergence_ac65() -> None:
 def test_end_to_end_attribution_diagnosis_tree_sse_and_budgets_ac65(
     client: TestClient,
     mail_sender: InMemoryMailSender,
+    monkeypatch,
 ) -> None:
+    class Model:
+        def complete_json(self, **kwargs):
+            return {"parsed": {"action": "query", "tool": "attribution"}}
+
+    monkeypatch.setitem(app.dependency_overrides, get_llm_client, Model)
     headers_a = _register_and_login(client, mail_sender, "s2_attr_a@example.com")
     headers_b = _register_and_login(client, mail_sender, "s2_attr_b@example.com")
 
@@ -371,10 +380,65 @@ def test_end_to_end_attribution_diagnosis_tree_sse_and_budgets_ac65(
     assert denied_trace.status_code == 404
 
 
+    class NoModel:
+        def complete_json(self, **kwargs):
+            raise AssertionError("explicit mode must not ask the model to choose a tool")
+
+    monkeypatch.setitem(app.dependency_overrides, get_llm_client, NoModel)
+
+    def compare(question, request_id):
+        resp = client.post("/api/v1/query/stream", headers=headers_a, json={
+            "session_id": session_id, "dataset_id": dataset_id, "analysis_mode": "attribution",
+            "question": question, "client_request_id": request_id,
+        })
+        assert resp.status_code == 200, resp.text
+        return _parse_sse_events(resp.text)
+
+    scoped = compare("2026-10 相比 2026-11 GMV，channel=App", "explicit-filtered")
+    tree = next(e["data"]["diagnosis_tree"] for e in scoped if e["event"] == "result")
+    assert tree["base_period"] == "2026-11" and tree["curr_period"] == "2026-10"
+    assert tree["root"]["base_value"] == 20400 and tree["root"]["curr_value"] == 60000
+    missing = compare("2026-12 相比 2026-10 GMV", "explicit-missing")
+    assert not any(e["event"] == "result" for e in missing)
+    assert "2026-12" in str(next(e["data"] for e in missing if e["event"] == "error"))
+
+
+def test_invalid_period_pairs_and_pareto_threshold():
+    from app.modules.query.attribution.engine import comparison_periods
+    from app.modules.query.sandbox.runner import build_builtin_analysis_script
+
+    last = ("2024-01", "2024-03")
+    assert comparison_periods("只看华东", inherited=last) == last
+    assert comparison_periods("2025-03 相比 2025-01", inherited=last) == ("2025-01", "2025-03")
+    assert comparison_periods("2025年1月相比2025年2月") == ("2025-02", "2025-01")
+    assert comparison_periods("2025/2/1 相比 2025/1/1") == ("2025-01-01", "2025-02-01")
+    for question in ("2025-01", "2025-01 和 2025-01", "2025-01 和 2025-03-02", "2025-01 2025-02 2025-03"):
+        with pytest.raises(AppError):
+            comparison_periods(question)
+    rows = [{"city": name, "gmv": v} for name, v in zip("ABC", [60, 25, 15])]
+    _, code = build_builtin_analysis_script("", ["city", "gmv"], rows, statistic="pareto")
+    out = run_sandbox_analysis(code=code, rows=rows)
+    assert [r["帕累托分层"][0] for r in out["rows"]] == ["A", "A", "B"]
+    assert "85.0%" in out["summary"]
+    with pytest.raises(AppError):
+        build_builtin_analysis_script("", ["city", "gmv"], [{"city": "A", "gmv": -1}], statistic="pareto")
+    _, code = build_builtin_analysis_script("", ["city", "gmv"], rows, statistic="quantile")
+    stats = run_sandbox_analysis(code=code, rows=rows)
+    assert stats["analysis_kind"] == "quantile"
+    assert next(r["值"] for r in stats["rows"] if "中位数" in r["统计项"]) == 25
+
+
+
 def test_python_sandbox_security_and_pareto_analysis_ac66(
     client: TestClient,
     mail_sender: InMemoryMailSender,
+    monkeypatch,
 ) -> None:
+    class Model:
+        def complete_json(self, **kwargs):
+            return {"parsed": {"action": "query", "tool": "statistics"}}
+
+    monkeypatch.setitem(app.dependency_overrides, get_llm_client, Model)
     sample_rows = [
         {"category": "3C", "amount": 8000},
         {"category": "服饰", "amount": 1500},

@@ -17,15 +17,16 @@ _EVIDENCE_ERROR_HINTS = (
     "syntax",
     "ambiguous",
     "无法识别",
+    "已确认",
+    "关联键",
+    "口径",
+    "分组",
+    "字段不在",
 )
-
-_S2_ESCALATION_HINTS = ("join", "window", "over", "cte", "group by", "aggregate")
-_S3_ESCALATION_HINTS = ("subquery", "nested", "cohort", "lag", "lead")
-
 
 @dataclass(frozen=True)
 class RecoveryDecision:
-    """Bounded recovery and strategy-escalation policy result (SDD §6.8)."""
+    """Bounded recovery and evidence policy result (SDD §6.8)."""
 
     should_retry: bool
     next_strategy: StrategyName
@@ -43,7 +44,7 @@ def decide_recovery(
     react_batches_used: int,
     max_react_batches: int,
 ) -> RecoveryDecision:
-    """Determine whether to retry, escalate strategy, trigger Bounded ReAct, or hard-stop."""
+    """Determine whether to retry, trigger Bounded ReAct, or hard-stop."""
     # Never mask S0 deterministic compiler errors or bypass 403/timeout/model-unavailable governance
     if exc.code == ErrorCode.QUERY_TIMEOUT:
         return RecoveryDecision(False, current_strategy, False, stop_reason="QUERY_TIMEOUT")
@@ -61,15 +62,9 @@ def decide_recovery(
         tok in msg_low for tok in _EVIDENCE_ERROR_HINTS
     )
 
-    next_strategy: StrategyName = current_strategy
-    if current_strategy == "S1" and any(tok in msg_low for tok in _S2_ESCALATION_HINTS):
-        next_strategy = "S2"
-    elif current_strategy == "S2" and any(tok in msg_low for tok in _S3_ESCALATION_HINTS):
-        next_strategy = "S3"
-
     return RecoveryDecision(
         should_retry=True,
-        next_strategy=next_strategy,
+        next_strategy=current_strategy,
         trigger_react=trigger_react,
         react_reason=exc.message if trigger_react else None,
     )

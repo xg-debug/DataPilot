@@ -89,6 +89,7 @@ class QueryTurn(Base):
         nullable=False,
     )
     question: Mapped[str] = mapped_column(Text, nullable=False)
+    answer_json: Mapped[Optional[dict[str, Any]]] = mapped_column(_JSON_VARIANT, nullable=True)
     parent_turn_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("query_turn.id", ondelete="SET NULL"),

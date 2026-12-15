@@ -1,0 +1,420 @@
+{
+  "table_row_counts": {
+    "DimCountry": 38,
+    "DimMonth": 12,
+    "DimProduct": 100,
+    "DimCustomer": 300,
+    "FactOrderHeader": 7035,
+    "FactOrderLine": 25799,
+    "MonthlyCountrySales": 611,
+    "MonthlyProductSales": 1846,
+    "QuarterlyRegionSummary": 30,
+    "WeekdaySalesSummary": 12,
+    "HourlyOrderTraffic": 30,
+    "CategoryMonthlySales": 120,
+    "PriceBandPerformance": 6,
+    "CustomerCohortMonthly": 78,
+    "CancelledOrderAudit": 155,
+    "HighValueOrders": 1329,
+    "BasketSizeDistribution": 6,
+    "CountryProductMatrix": 207
+  },
+  "q01_join_category_line_gmv": [
+    {
+      "category": "HOME_DECOR",
+      "gmv": 433943.99
+    },
+    {
+      "category": "GENERAL_GOODS",
+      "gmv": 407961.58
+    },
+    {
+      "category": "BAGS_ACCESSORIES",
+      "gmv": 398737.73
+    },
+    {
+      "category": "KITCHEN_DINING",
+      "gmv": 362334.43
+    },
+    {
+      "category": "GIFT_SEASONAL",
+      "gmv": 132628.33
+    }
+  ],
+  "q02_join_region_header_gmv": [
+    {
+      "region": "UK",
+      "gmv": 3469849.85
+    },
+    {
+      "region": "Europe",
+      "gmv": 918432.03
+    },
+    {
+      "region": "Overseas",
+      "gmv": 184988.73
+    }
+  ],
+  "q03_join_quarter_header_gmv": [
+    {
+      "biz_quarter": "2010-Q4",
+      "gmv": 320552.7
+    },
+    {
+      "biz_quarter": "2011-Q1",
+      "gmv": 934526.95
+    },
+    {
+      "biz_quarter": "2011-Q2",
+      "gmv": 1005134.76
+    },
+    {
+      "biz_quarter": "2011-Q3",
+      "gmv": 1207799.02
+    },
+    {
+      "biz_quarter": "2011-Q4",
+      "gmv": 1105257.18
+    }
+  ],
+  "q04_join_segment_header_gmv": [
+    {
+      "segment": "VIP",
+      "gmv": 2700945.15
+    },
+    {
+      "segment": "CORE",
+      "gmv": 1031350.31
+    },
+    {
+      "segment": "STANDARD",
+      "gmv": 840975.15
+    }
+  ],
+  "q05_3table_region_category_gmv": [
+    {
+      "region": "UK",
+      "category": "HOME_DECOR",
+      "gmv": 373465.57
+    },
+    {
+      "region": "UK",
+      "category": "BAGS_ACCESSORIES",
+      "gmv": 325513.37
+    },
+    {
+      "region": "UK",
+      "category": "GENERAL_GOODS",
+      "gmv": 301181.46
+    },
+    {
+      "region": "UK",
+      "category": "KITCHEN_DINING",
+      "gmv": 290022.36
+    },
+    {
+      "region": "UK",
+      "category": "GIFT_SEASONAL",
+      "gmv": 116607.15
+    },
+    {
+      "region": "Europe",
+      "category": "GENERAL_GOODS",
+      "gmv": 88183.82
+    },
+    {
+      "region": "Europe",
+      "category": "BAGS_ACCESSORIES",
+      "gmv": 65670.69
+    },
+    {
+      "region": "Europe",
+      "category": "KITCHEN_DINING",
+      "gmv": 58590.39
+    },
+    {
+      "region": "Europe",
+      "category": "HOME_DECOR",
+      "gmv": 44359.56
+    },
+    {
+      "region": "Overseas",
+      "category": "GENERAL_GOODS",
+      "gmv": 18596.3
+    }
+  ],
+  "q06_fanout_1n_header_orders_and_line_gmv": [
+    {
+      "country": "United Kingdom",
+      "order_cnt": 2403,
+      "line_gmv": 373393.57
+    },
+    {
+      "country": "EIRE",
+      "order_cnt": 134,
+      "line_gmv": 15317.06
+    },
+    {
+      "country": "Netherlands",
+      "order_cnt": 24,
+      "line_gmv": 11947.33
+    },
+    {
+      "country": "France",
+      "order_cnt": 85,
+      "line_gmv": 9915.48
+    },
+    {
+      "country": "Australia",
+      "order_cnt": 22,
+      "line_gmv": 8929.02
+    }
+  ],
+  "q07_window_rank_country_in_region": [
+    {
+      "region": "Europe",
+      "country": "EIRE",
+      "gmv": 276113.07,
+      "rnk": 1
+    },
+    {
+      "region": "Europe",
+      "country": "Netherlands",
+      "gmv": 273718.32,
+      "rnk": 2
+    },
+    {
+      "region": "Overseas",
+      "country": "Australia",
+      "gmv": 138521.31,
+      "rnk": 1
+    },
+    {
+      "region": "Overseas",
+      "country": "Japan",
+      "gmv": 37416.37,
+      "rnk": 2
+    },
+    {
+      "region": "UK",
+      "country": "United Kingdom",
+      "gmv": 8432599.99,
+      "rnk": 1
+    }
+  ],
+  "q08_window_cumulative_monthly_gmv": [
+    {
+      "biz_month": "2010-12",
+      "month_gmv": 823746.14,
+      "cum_gmv": 823746.14
+    },
+    {
+      "biz_month": "2011-01",
+      "month_gmv": 691364.56,
+      "cum_gmv": 1515110.7
+    },
+    {
+      "biz_month": "2011-02",
+      "month_gmv": 523631.89,
+      "cum_gmv": 2038742.59
+    },
+    {
+      "biz_month": "2011-03",
+      "month_gmv": 717639.36,
+      "cum_gmv": 2756381.95
+    },
+    {
+      "biz_month": "2011-04",
+      "month_gmv": 537808.62,
+      "cum_gmv": 3294190.57
+    },
+    {
+      "biz_month": "2011-05",
+      "month_gmv": 770536.02,
+      "cum_gmv": 4064726.59
+    },
+    {
+      "biz_month": "2011-06",
+      "month_gmv": 761739.9,
+      "cum_gmv": 4826466.49
+    },
+    {
+      "biz_month": "2011-07",
+      "month_gmv": 719221.19,
+      "cum_gmv": 5545687.68
+    },
+    {
+      "biz_month": "2011-08",
+      "month_gmv": 759138.38,
+      "cum_gmv": 6304826.06
+    },
+    {
+      "biz_month": "2011-09",
+      "month_gmv": 1058590.17,
+      "cum_gmv": 7363416.23
+    },
+    {
+      "biz_month": "2011-10",
+      "month_gmv": 1154979.3,
+      "cum_gmv": 8518395.53
+    },
+    {
+      "biz_month": "2011-11",
+      "month_gmv": 1509496.33,
+      "cum_gmv": 10027891.86
+    }
+  ],
+  "q09_window_region_share_pct": [
+    {
+      "region": "UK",
+      "gmv": 8432599.99,
+      "share_pct": 84.09
+    },
+    {
+      "region": "Europe",
+      "gmv": 1356494.39,
+      "share_pct": 13.53
+    },
+    {
+      "region": "Overseas",
+      "gmv": 238797.48,
+      "share_pct": 2.38
+    }
+  ],
+  "q10_subquery_above_avg_countries": [
+    {
+      "country": "United Kingdom",
+      "gmv": 8432599.99
+    },
+    {
+      "country": "EIRE",
+      "gmv": 276113.07
+    },
+    {
+      "country": "Netherlands",
+      "gmv": 273718.32
+    }
+  ],
+  "q11_window_sku_top1_per_category": [
+    {
+      "category": "GENERAL_GOODS",
+      "stock_code": "DOT",
+      "gmv": 186376.08
+    },
+    {
+      "category": "KITCHEN_DINING",
+      "stock_code": "22423",
+      "gmv": 168477.87
+    },
+    {
+      "category": "HOME_DECOR",
+      "stock_code": "85123A",
+      "gmv": 102292.39
+    },
+    {
+      "category": "GIFT_SEASONAL",
+      "stock_code": "47566",
+      "gmv": 98585.85
+    },
+    {
+      "category": "BAGS_ACCESSORIES",
+      "stock_code": "85099B",
+      "gmv": 92113.15
+    }
+  ],
+  "q12_cte_mom_growth_2011_11": [
+    {
+      "biz_month": "2011-11",
+      "gmv": 1509496.33,
+      "prev_gmv": 1154979.3,
+      "mom_pct": 30.69
+    }
+  ],
+  "q13_cte_qoq_2011q4_vs_2011q3": [
+    {
+      "region": "UK",
+      "q3_gmv": 2107118.79,
+      "q4_gmv": 2264321.22,
+      "delta_gmv": 157202.43
+    },
+    {
+      "region": "Overseas",
+      "q3_gmv": 57748.77,
+      "q4_gmv": 47346.6,
+      "delta_gmv": -10402.17
+    },
+    {
+      "region": "Europe",
+      "q3_gmv": 372082.18,
+      "q4_gmv": 352807.81,
+      "delta_gmv": -19274.37
+    }
+  ],
+  "q14_cohort_2010_12_month3_retention": [
+    {
+      "cohort_month": "2010-12",
+      "months_since_first": 3,
+      "active_buyers": 340,
+      "cohort_size": 885,
+      "retention_rate": 38.42
+    }
+  ],
+  "q15_cte_vip_vs_standard_avg_order_value": [
+    {
+      "segment": "VIP",
+      "orders": 1994,
+      "gmv": 2700945.15,
+      "aov": 1354.54
+    },
+    {
+      "segment": "CORE",
+      "orders": 1864,
+      "gmv": 1031350.31,
+      "aov": 553.3
+    },
+    {
+      "segment": "STANDARD",
+      "orders": 1834,
+      "gmv": 840975.15,
+      "aov": 458.55
+    }
+  ],
+  "q16_cte_multistage_top_category_growth": [
+    {
+      "category": "HOME_DECOR",
+      "gmv_h1": 778632.77,
+      "gmv_h2": 1184388.42,
+      "diff": 405755.65
+    },
+    {
+      "category": "GENERAL_GOODS",
+      "gmv_h1": 1534499.76,
+      "gmv_h2": 1934460.99,
+      "diff": 399961.23
+    },
+    {
+      "category": "GIFT_SEASONAL",
+      "gmv_h1": 326961.43,
+      "gmv_h2": 687323.78,
+      "diff": 360362.35
+    },
+    {
+      "category": "BAGS_ACCESSORIES",
+      "gmv_h1": 493560.32,
+      "gmv_h2": 594325.51,
+      "diff": 100765.19
+    },
+    {
+      "category": "KITCHEN_DINING",
+      "gmv_h1": 869066.07,
+      "gmv_h2": 800926.67,
+      "diff": -68139.4
+    }
+  ],
+  "q20_rule_uk_completed_line_gmv": [
+    {
+      "country": "United Kingdom",
+      "gmv": 1406789.91
+    }
+  ]
+}

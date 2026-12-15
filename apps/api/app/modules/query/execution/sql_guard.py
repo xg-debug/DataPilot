@@ -10,6 +10,8 @@ from sqlglot import exp
 
 from app.core.config import get_settings
 from app.core.errors import AppError, ErrorCode
+from app.modules.query.execution.join_checks import validate_joins
+from app.modules.query.execution.query_checks import check_model_query
 from app.modules.query.planner.service import PlannerContext
 
 _FORBIDDEN_AST_NODES = (
@@ -64,6 +66,8 @@ class SqlGuardResult:
     safe_sql: str
     params: Dict[str, Any]
     applied_limit: int
+    source_table_ids: tuple[str, ...] = ()
+    relation_ids: tuple[str, ...] = ()
 
 
 def _is_inside_count(node: exp.Expression) -> bool:
@@ -81,6 +85,8 @@ def validate_sql_candidate(
     context: PlannerContext,
     *,
     max_rows_limit: int | None = None,
+    model_query: bool = False,
+    expected_shape: str | None = None,
 ) -> SqlGuardResult:
     """Parse SQL via SQLGlot AST and enforce read-only, dataset scope, forbidden columns, and LIMIT."""
     settings = get_settings()
@@ -174,7 +180,7 @@ def validate_sql_candidate(
             if t_name in cte_names and not s_name:
                 continue
             if s_name:
-                if (s_name, t_name) not in allowed_qualified and t_name not in allowed_table_names:
+                if node.catalog or (s_name, t_name) not in allowed_qualified:
                     raise AppError(
                         code=ErrorCode.SQL_NOT_ALLOWED,
                         message=f"数据表「{s_name}.{t_name}」未获当前数据集授权，已被拦截。",
@@ -237,6 +243,11 @@ def validate_sql_candidate(
                 status_code=status.HTTP_403_FORBIDDEN,
             )
 
+    relation_ids = validate_joins(root, context) if root.find(exp.Join) is not None else ()
+
+    if model_query:
+        check_model_query(root, context, params, expected_shape)
+
     # Enforce bounded LIMIT on the root SELECT / SetOperation
     applied_limit = limit_cap
     limit_expr = root.args.get("limit")
@@ -264,4 +275,7 @@ def validate_sql_candidate(
         safe_params[str(k)] = v
 
     safe_sql = root.sql(dialect=sqlglot_dialect)
-    return SqlGuardResult(safe_sql=safe_sql, params=safe_params, applied_limit=applied_limit)
+    return SqlGuardResult(
+        safe_sql=safe_sql, params=safe_params, applied_limit=applied_limit,
+        source_table_ids=tuple(sorted(referenced_physical_table_ids)), relation_ids=relation_ids,
+    )

@@ -80,7 +80,21 @@ export interface QueryTraceDto {
   total_duration_ms: number | null;
 }
 
+export interface QueryAnswer {
+  kind: string;
+  text: string;
+  suggestions?: string[];
+  needs_tables?: boolean;
+  missing_concepts?: string[];
+  evidence?: {
+    facts: Array<{ label: string; value: string }>;
+    truncated: boolean;
+    preview_only: boolean;
+  };
+}
+
 export interface QueryResultPayload {
+  answer?: QueryAnswer | null;
   turn_id: string;
   attempt_id?: string;
   execution_id?: string | null;
@@ -148,6 +162,8 @@ export interface QueryStreamHandlers {
   }) => void;
   onTraceSummary?: (data: QueryTraceDto) => void;
   onResult?: (data: QueryResultPayload) => void;
+  onDelta?: (data: { turn_id: string; text: string }) => void | Promise<void>;
+  onAnswer?: (data: { turn_id: string; answer: QueryAnswer }) => void;
   onCancelled?: (data: { turn_id: string; attempt_id?: string; status: string }) => void;
   onError?: (data: { turn_id?: string; error_code: string; message: string }) => void;
 }
@@ -164,6 +180,7 @@ export async function listQuerySessions(): Promise<{ items: QuerySessionSummary[
 }
 
 export interface QuerySessionTurnDto {
+  answer?: QueryAnswer | null;
   id: string;
   question: string;
   parent_turn_id: string | null;
@@ -261,12 +278,14 @@ async function consumePostSse(
   }
 
   const reader = resp.body?.getReader();
-  if (!reader) return;
+  if (!reader) throw new Error('未收到回复，请重试。');
+  let terminal = false;
 
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
 
-  const dispatchBlock = (block: string) => {
+  const dispatchBlock = async (block: string) => {
+    if (signal?.aborted) return;
     const lines = block.split('\n');
     let eventName = 'message';
     const dataParts: string[] = [];
@@ -278,6 +297,7 @@ async function consumePostSse(
       }
     }
     if (!dataParts.length) return;
+    if (['result', 'answer', 'error', 'cancelled', 'clarification'].includes(eventName)) terminal = true;
     const data = JSON.parse(dataParts.join('\n')) as Record<string, unknown>;
     if (eventName === 'stage') handlers.onStage?.(data as never);
     else if (eventName === 'clarification') handlers.onClarification?.(data as never);
@@ -285,6 +305,8 @@ async function consumePostSse(
     else if (eventName === 'sandbox.completed') handlers.onSandboxCompleted?.(data as never);
     else if (eventName === 'trace.summary') handlers.onTraceSummary?.(data as never);
     else if (eventName === 'result') handlers.onResult?.(data as never);
+    else if (eventName === 'answer.delta') await handlers.onDelta?.(data as never);
+    else if (eventName === 'answer') handlers.onAnswer?.(data as never);
     else if (eventName === 'cancelled') handlers.onCancelled?.(data as never);
     else if (eventName === 'error') handlers.onError?.(data as never);
   };
@@ -293,17 +315,20 @@ async function consumePostSse(
     const { done, value } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
+    buffer = buffer.replace(/\r\n/g, '\n');
     let sepIdx = buffer.indexOf('\n\n');
     while (sepIdx !== -1) {
       const block = buffer.slice(0, sepIdx).trim();
       buffer = buffer.slice(sepIdx + 2);
-      if (block) dispatchBlock(block);
+      if (block) await dispatchBlock(block);
       sepIdx = buffer.indexOf('\n\n');
     }
   }
+  buffer += decoder.decode();
   if (buffer.trim()) {
-    dispatchBlock(buffer.trim());
+    await dispatchBlock(buffer.trim());
   }
+  if (!terminal && !signal?.aborted) throw new Error('回复中断，请重新提问。');
 }
 
 export async function streamQuery(
@@ -314,11 +339,13 @@ export async function streamQuery(
     base_plan_version?: number | null;
     client_request_id: string;
     plan_patch?: PlanPatch;
+    table_ids?: string[];
+    analysis_mode?: 'auto' | 'attribution' | 'pareto' | 'quantile';
   },
   handlers: QueryStreamHandlers,
   signal?: AbortSignal
 ): Promise<void> {
-  return consumePostSse('/api/v1/query/stream', payload, handlers, signal);
+  return consumePostSse('/api/v1/query/stream', { ...payload, live_updates: true }, handlers, signal);
 }
 
 export async function getTurnPlanVersions(

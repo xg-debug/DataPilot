@@ -264,9 +264,15 @@ def test_mysql_ssrf_encryption_reuse_and_p09_reference_guard_ac03_ac04_ac05_ac57
                 columns=[
                     IntrospectedColumn("id", "BIGINT", False, is_primary_key=True),
                     IntrospectedColumn("channel_id", "BIGINT", False),
+                    IntrospectedColumn("tenant_id", "BIGINT", False),
+                    IntrospectedColumn("other_id", "BIGINT", False),
                     IntrospectedColumn("amount", "DECIMAL(12,2)", False),
                 ],
-                foreign_keys=[IntrospectedForeignKey("channel_id", "channels", "id")],
+                foreign_keys=[
+                    IntrospectedForeignKey("channel_id", "channels", "id", "channel_fk"),
+                    IntrospectedForeignKey("tenant_id", "channels", "tenant_id", "channel_fk"),
+                    IntrospectedForeignKey("other_id", "channels", "id", "other_fk"),
+                ],
             ),
             IntrospectedTable(
                 schema_name="analytics_ro",
@@ -275,6 +281,7 @@ def test_mysql_ssrf_encryption_reuse_and_p09_reference_guard_ac03_ac04_ac05_ac57
                 row_estimate=20,
                 columns=[
                     IntrospectedColumn("id", "BIGINT", False, is_primary_key=True),
+                    IntrospectedColumn("tenant_id", "BIGINT", False),
                     IntrospectedColumn("channel_name", "VARCHAR(64)", False),
                 ],
             ),
@@ -328,6 +335,27 @@ def test_mysql_ssrf_encryption_reuse_and_p09_reference_guard_ac03_ac04_ac05_ac57
     conn_id = conn_body["id"]
     assert "SuperSecretDBPassword!" not in str(conn_body)
 
+    # New and saved connections must expose the same complete, distinct paths.
+    preview = client.post(
+        "/api/v1/datasources/test",
+        headers=headers,
+        json={
+            "host": "93.184.216.34",
+            "port": 3306,
+            "database": "analytics_ro",
+            "username": "bi_readonly",
+            "password": "SuperSecretDBPassword!",
+        },
+    )
+    saved = client.get(f"/api/v1/datasources/{conn_id}/tables", headers=headers)
+    for tables in (preview.json()["available_tables"], saved.json()["items"]):
+        orders = next(t for t in tables if t["name"] == "orders")
+        assert orders["foreign_keys"] == [
+            {"target_table": "channels", "columns": ["channel_id", "tenant_id"],
+             "target_columns": ["id", "tenant_id"]},
+            {"target_table": "channels", "columns": ["other_id"], "target_columns": ["id"]},
+        ]
+
     # Verify stored password is Fernet-encrypted in PostgreSQL
     ds_row = db_session.scalar(select(Datasource).where(Datasource.id == uuid.UUID(conn_id)))
     assert ds_row is not None
@@ -352,7 +380,8 @@ def test_mysql_ssrf_encryption_reuse_and_p09_reference_guard_ac03_ac04_ac05_ac57
     assert "internal_audit_secret" not in {t["physical_name"] for t in ds1.json()["tables"]}
     # PK_FK relation auto-discovered as DRAFT
     rels = client.get(f"/api/v1/datasets/{ds1_id}/relations", headers=headers).json()["items"]
-    assert len(rels) == 1 and rels[0]["status"] == "DRAFT"
+    assert sorted(len(r["join_keys"]) for r in rels) == [1, 2]
+    assert all(r["status"] == "DRAFT" for r in rels)
 
     ds2 = client.post(
         "/api/v1/datasets",
@@ -366,6 +395,40 @@ def test_mysql_ssrf_encryption_reuse_and_p09_reference_guard_ac03_ac04_ac05_ac57
     )
     assert ds2.status_code == 201
     ds2_id = ds2.json()["id"]
+
+    endpoint = f"/api/v1/datasets/{ds2_id}/tables"
+    other = _register_activate_and_login(client, mail_sender, "other-tables@example.com")
+    payload = {"selected_tables": ["orders", "orders"]}
+    assert client.post(endpoint, headers={"Authorization": f"Bearer {other}"}, json=payload).status_code == 404
+    failed = client.post(endpoint, headers=headers, json={"selected_tables": ["orders", "missing"]})
+    assert failed.status_code == 422
+    before = client.get(f"/api/v1/datasets/{ds2_id}", headers=headers).json()
+    assert before["tables"] == ds2.json()["tables"]
+    added = client.post(endpoint, headers=headers, json=payload)
+    assert added.status_code == 200, added.text
+    updated = added.json()
+    assert updated["schema_revision"] == before["schema_revision"] + 1
+    assert updated["table_count"] == 2 and before["tables"][0] in updated["tables"]
+    retry = client.post(endpoint, headers=headers, json=payload).json()
+    assert retry["schema_revision"] == updated["schema_revision"]
+    drafts = client.get(f"/api/v1/datasets/{ds2_id}/relations", headers=headers).json()["items"]
+    assert len(drafts) == 2 and all(r["status"] == "DRAFT" for r in drafts)
+
+    import pytest
+
+    from app.core.errors import AppError
+    from app.modules.datasets.models import Dataset
+    from app.modules.query.execution.sql_guard import validate_sql_candidate
+    from app.modules.query.planner.service import build_planner_context
+
+    dataset = db_session.get(Dataset, uuid.UUID(ds2_id))
+    scope = build_planner_context(db_session, dataset, "mysql", [before["tables"][0]["id"]])
+    assert [t["physical_name"] for t in scope.llm_context_payload["tables"]] == ["channels"]
+    assert not scope.relations_by_id
+    with pytest.raises(AppError):
+        validate_sql_candidate("SELECT id FROM orders", {}, scope)
+    with pytest.raises(AppError):
+        build_planner_context(db_session, dataset, "mysql", [ds1.json()["tables"][0]["id"]])
 
     # 4. P-09 / AC-57: Cannot delete datasource while referenced (2 -> 1 -> 0)
     blocked1 = client.delete(f"/api/v1/datasources/{conn_id}", headers=headers)

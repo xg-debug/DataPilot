@@ -47,6 +47,7 @@ class ExecutionHarness:
             },
         }
         self.retrieved_evidence: Dict[str, Any] = {}
+        self.example_scores: Optional[Dict[str, float]] = None
         self.node_statuses: Dict[str, Dict[str, Any]] = {
             name: {"status": "SKIPPED", "detail": None} for name in NODE_NAMES
         }

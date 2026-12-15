@@ -14,6 +14,7 @@ from app.modules.datasets import service
 from app.modules.datasets.models import Dataset
 from app.modules.datasets.mysql_inspector import MySQLInspector, get_mysql_inspector
 from app.modules.datasets.schemas import (
+    AddMysqlTablesRequest,
     DatasetCreateRequest,
     DatasourceCreateRequest,
     DatasourceTestRequest,
@@ -206,6 +207,21 @@ async def create_dataset(
         payload=payload,
         inspector=inspector,
         settings=settings,
+    )
+
+
+@router.post("/datasets/{dataset_id}/tables")
+def add_mysql_tables(
+    dataset_id: str,
+    payload: AddMysqlTablesRequest,
+    current_user: Annotated[AppUser, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)],
+    inspector: Annotated[MySQLInspector, Depends(get_mysql_inspector)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict:
+    return service.add_mysql_tables(
+        db, owner_id=current_user.id, dataset_id=dataset_id,
+        selected_tables=payload.selected_tables, inspector=inspector, settings=settings,
     )
 
 

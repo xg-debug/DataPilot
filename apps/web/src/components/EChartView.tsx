@@ -31,6 +31,7 @@ const NUMERIC_TYPE_SET = new Set([
 
 function isNumericColumn(col: ChartColumn, rows: Array<Record<string, unknown>>): boolean {
   const norm = (col.type || '').toLowerCase();
+  if (norm === 'date' || norm === 'dimension') return false;
   if (NUMERIC_TYPE_SET.has(norm)) return true;
   if (norm.includes('int') || norm.includes('decimal') || norm.includes('float') || norm.includes('num')) {
     return true;
@@ -79,7 +80,8 @@ export function EChartView({ columns, rows, chartKind, height = 270 }: EChartVie
     const chart = instanceRef.current;
     if (!chart || !hasRenderableData) return;
 
-    const numCols = columns.filter((c) => isNumericColumn(c, rows));
+    const countGroups = columns.length === 2 && columns[1].key === 'record_count';
+    const numCols = countGroups ? columns.slice(1) : columns.filter((c) => isNumericColumn(c, rows));
     const dimCol =
       columns.find((c) => !isNumericColumn(c, rows)) || columns[0];
     const effectiveNumCols = numCols.length > 0 ? numCols : columns.slice(1, 2);

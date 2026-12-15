@@ -32,6 +32,7 @@ from app.modules.datasets.models import (
 from app.modules.datasets.mysql_inspector import (
     IntrospectedTable,
     MySQLInspector,
+    foreign_key_groups,
     serialize_introspected_table,
 )
 from app.modules.datasets.physical_store import (
@@ -62,15 +63,14 @@ def parse_uuid(raw_id: str, error_code: str = ErrorCode.NOT_FOUND, message: str 
         ) from exc
 
 
-def get_owned_dataset(db: Session, owner_id: uuid.UUID, dataset_id: str) -> Dataset:
+def get_owned_dataset(db: Session, owner_id: uuid.UUID, dataset_id: str, *, lock: bool = False) -> Dataset:
     parsed_id = parse_uuid(dataset_id, ErrorCode.DATASET_NOT_FOUND, "数据集不存在。")
-    dataset = db.scalar(
-        select(Dataset).where(
-            Dataset.id == parsed_id,
-            Dataset.owner_id == owner_id,
-            Dataset.status != "DELETED",
-        )
+    stmt = select(Dataset).where(
+        Dataset.id == parsed_id,
+        Dataset.owner_id == owner_id,
+        Dataset.status != "DELETED",
     )
+    dataset = db.scalar(stmt.with_for_update() if lock else stmt)
     if dataset is None:
         raise AppError(
             code=ErrorCode.DATASET_NOT_FOUND,
@@ -401,6 +401,16 @@ def preview_uploaded_file(
     }
 
 
+def _column_profile(table: ParsedTable, name: str, dtype: str) -> dict:
+    # Bound memory and never persist example values from customer records.
+    sample = table.rows[:2000]
+    values = [row[name] for row in sample if row.get(name) is not None]
+    stats = {"size": len(sample), "missing": len(sample) - len(values), "unique": len(set(values))}
+    if values and dtype in {"DATE", "TIMESTAMP"}:
+        stats["range"] = [str(min(values)), str(max(values))]
+    return stats
+
+
 def _parsed_tables_to_specs(
     parsed_tables: List[ParsedTable],
     manifest: List[Dict[str, str]],
@@ -423,6 +433,8 @@ def _parsed_tables_to_specs(
                         data_type=col.data_type,
                         nullable=col.nullable,
                         sensitive_risk_reason=col.sensitive_risk_reason,
+                        profile=_column_profile(parsed, col.physical_name, col.data_type)
+                        if not col.sensitive_risk_reason else None,
                     )
                     for col in parsed.columns
                 ],
@@ -1229,6 +1241,13 @@ def create_mysql_dataset(
     )
     db.flush()
 
+    _draft_mysql_relations(db, dataset, introspected, found_names)
+    db.commit()
+    db.refresh(dataset)
+    return serialize_dataset_detail(db, dataset)
+
+
+def _draft_mysql_relations(db: Session, dataset: Dataset, introspected, added: set[str]) -> None:
     # Auto-create DRAFT PK_FK candidate relations only between authorized selected tables
     tables_by_name = {
         tbl.logical_name: tbl
@@ -1242,7 +1261,7 @@ def create_mysql_dataset(
     fields_by_table_col: Dict[tuple[uuid.UUID, str], DatasetField] = {}
     for tbl in tables_by_name.values():
         for fld in db.scalars(
-            select(DatasetField).where(DatasetField.table_id == tbl.id)
+            select(DatasetField).where(DatasetField.table_id == tbl.id, DatasetField.is_active.is_(True))
         ).all():
             fields_by_table_col[(tbl.id, fld.physical_name)] = fld
 
@@ -1250,13 +1269,23 @@ def create_mysql_dataset(
         left_tbl = tables_by_name.get(t.physical_name)
         if left_tbl is None:
             continue
-        for fk in t.foreign_keys:
-            right_tbl = tables_by_name.get(fk.right_table)
+        for keys in foreign_key_groups(t):
+            if t.physical_name not in added and keys[0].right_table not in added:
+                continue
+            right_tbl = tables_by_name.get(keys[0].right_table)
             if right_tbl is None:
                 continue
-            left_fld = fields_by_table_col.get((left_tbl.id, fk.left_column))
-            right_fld = fields_by_table_col.get((right_tbl.id, fk.right_column))
-            if left_fld is None or right_fld is None:
+            join_keys = []
+            for fk in keys:
+                left_fld = fields_by_table_col.get((left_tbl.id, fk.left_column))
+                right_fld = fields_by_table_col.get((right_tbl.id, fk.right_column))
+                if left_fld is None or right_fld is None:
+                    break
+                join_keys.append({
+                    "left_field_id": str(left_fld.id),
+                    "right_field_id": str(right_fld.id),
+                })
+            if len(join_keys) != len(keys):
                 continue
             db.add(
                 TableRelation(
@@ -1264,18 +1293,48 @@ def create_mysql_dataset(
                     dataset_id=dataset.id,
                     left_table_id=left_tbl.id,
                     right_table_id=right_tbl.id,
-                    join_keys=[
-                        {
-                            "left_field_id": str(left_fld.id),
-                            "right_field_id": str(right_fld.id),
-                        }
-                    ],
+                    join_keys=join_keys,
                     cardinality="N:1",
                     source="PK_FK",
                     status="DRAFT",
                 )
             )
 
+
+def add_mysql_tables(db: Session, *, owner_id: uuid.UUID, dataset_id: str,
+                     selected_tables: list[str], inspector: MySQLInspector, settings: Settings):
+    dataset = get_owned_dataset(db, owner_id, dataset_id, lock=True)
+    if dataset.source_type != "MYSQL" or not dataset.datasource_id or dataset.status != "AVAILABLE":
+        raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422,
+                       message="仅可向正常使用中的 MySQL 数据集补充表。")
+    ds = get_owned_datasource(db, owner_id, str(dataset.datasource_id))
+    existing = set(db.scalars(select(DatasetTable.physical_name).where(
+        DatasetTable.dataset_id == dataset.id, DatasetTable.is_active.is_(True)
+    )))
+    added = set(selected_tables) - existing
+    if not added:
+        return serialize_dataset_detail(db, dataset)
+    names = existing | added
+    if len({n.casefold() for n in names}) != len(names):
+        raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422,
+                       message="表名仅大小写不同，请核对后再补充。")
+    tables = inspector.introspect_schema(
+        host=ds.host, port=ds.port, database=ds.database_name, username=ds.username,
+        password=decrypt_secret(ds.config_ciphertext, settings), selected_tables=sorted(names),
+    )
+    if {t.physical_name for t in tables} != names or any(
+        t.schema_name != ds.database_name or not t.columns for t in tables
+    ):
+        raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422,
+                       message="部分表已不可用，请刷新表列表后重试。原数据集未变更。")
+    apply_schema_sync_and_invalidate(
+        db, dataset, _introspected_to_specs([t for t in tables if t.physical_name in added]),
+        active_revision=dataset.schema_revision + 1, append_only=True,
+    )
+    if dataset.description == f"MySQL 只读直连，已授权 {len(existing)} 个表/视图":
+        dataset.description = f"MySQL 只读直连，已授权 {len(names)} 个表/视图"
+    db.flush()
+    _draft_mysql_relations(db, dataset, tables, added)
     db.commit()
     db.refresh(dataset)
     return serialize_dataset_detail(db, dataset)
@@ -1290,7 +1349,7 @@ def refresh_mysql_dataset_schema(
     event_bus: TaskEventBus,
     settings: Optional[Settings] = None,
 ) -> Dict[str, Any]:
-    dataset = get_owned_dataset(db, owner_id, dataset_id)
+    dataset = get_owned_dataset(db, owner_id, dataset_id, lock=True)
     if dataset.source_type != "MYSQL" or dataset.datasource_id is None:
         raise AppError(
             code=ErrorCode.VALIDATION_ERROR,
@@ -1298,13 +1357,7 @@ def refresh_mysql_dataset_schema(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         )
 
-    ds = db.scalar(select(Datasource).where(Datasource.id == dataset.datasource_id))
-    if ds is None:
-        raise AppError(
-            code=ErrorCode.DATASOURCE_CONNECTION_FAILED,
-            message="关联的 MySQL 连接不存在。",
-            status_code=status.HTTP_404_NOT_FOUND,
-        )
+    ds = get_owned_datasource(db, owner_id, str(dataset.datasource_id))
 
     authorized_tables = [
         tbl.logical_name

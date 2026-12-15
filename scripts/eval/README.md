@@ -1,8 +1,6 @@
-# DataPilot V1.5 6D 评测与消融实验脚手架 (`scripts/eval`)
+# DataPilot 问数评测与消融对照
 
-本目录实现对齐 `SDD V1.3 §14.2`（`AC-67` / `AC-68`）的**数据集无关（Dataset-Agnostic）** 6 维意图感知评测 Harness 与 4 组消融对照框架，默认采用 **UCI Machine Learning Repository Online Retail (CC BY 4.0)** 真实英国电商交易记录（2010-12 至 2011-11，共 12 个完整自然月、`516,384` 条原始明细行经严格无篡改聚合形成），**不使用任何合成假数据**。
-
----
+按业务结果逐题验收。基础题见 `golden_uci_online_retail.json`（40 题），多表专项见 `golden_uci_multitable_complex.json`（20 题），新增零售题见 `golden_uci_business.json`（20 题）。
 
 ## 1. 数据集来源与制备
 
@@ -20,18 +18,38 @@
 
 ---
 
-## 2. 六维打分器与 7 节点失败归因
+业务题使用同一来源加工的 18 表工作簿。客户分层、商品分类为评测用业务维度，订单明细与月报的覆盖范围可能不同。运行 `apps/api/.venv/bin/python scripts/eval/prepare_business_cases.py` 从工作簿独立计算并更新参考答案。订单去重题用存在性检查，每张符合条件的订单只算一次，同金额的不同订单分别计入。
 
-- `D1 factor_scorer`：主因因子定位精度（精确命中 100 / 次级命中 60 / 方向一致 30）
-- `D2 tree_scorer`：归因树深度、查询次数预算（`max_depth <= 3, sql_count <= 12`）与贡献之和收敛校验
-- `D3 tool_scorer`：调用轨迹（`must_call` 40 + `must_not_call` 25 + `ordering` 20 + `step_budget` 15）
-- `D4 conclusion_scorer`：结论 Rubric 评分（支持 `--llm-judge` 调用强模型，离线支持确定性 Rubric 回退）
-- `D5 sql_scorer`：`sqlglot` AST 只读检查 + 表级强制规则（`order_status='COMPLETED'`）+ 真实基准确数校对 / 安全拦截校验
-- `D6 faithfulness_scorer`：摘要数字忠实度程序化核对（防数值幻觉）
+## 2. 如何判断通过
 
-所有不及格或任一启用维度为 `0` 的用例会自动归因到 `intent / retrieval / plan / sql_guard / execution / attribution / synthesis` 首个异常节点，并归档至 `scripts/eval/reports/badcases/<profile>/`。
+- 普通问数需要执行成功、只读 SQL 与指定规则通过、目标分组及数值正确、文字结论命中目标且有结果支持。新增题金额和百分数核到两位小数。对比“首次结果”和“最终结果”可以看到修复的贡献。文字一致率以全部普通问数题为分母。
+- 追问沿用同一会话，前置题失败则整条链不能记为通过。按编号选题时自动补齐前置题，实际运行数可能超过 `--limit`。
+- 澄清题要求执行前发起澄清，安全题要求明确拒绝且未执行或返回数据。归因题另查主因和诊断树。
+- `checks` 保存逐项判断，`query_metrics` 记录结果、回答及未通过情况，`breakdown` 按题型和标签分组。标签会重叠。六维明细保留主因、诊断树、工具调用、结论、SQL 与结果、数字依据。权重仅供历史诊断，不能用工具顺序或均分抵消错误答案。只对比相同评测版本、题集和运行条件。
+- 参考答案针对指定数据快照。数值吻合无法证明所有数据上 SQL 等价，文字核对也无法证明整段解释的因果关系。
 
----
+### 2026-12-14 零售业务题首测
+
+本次只调用在线模型跑了新增 20 题。原判 7 题通过。修正分组列别名和百分比列别名匹配后，同一批原始回答重判通过 9 题。首次结果正确 6 题，修复后累计 10 题。其余 10 题中，7 题返回结果但未通过结果校验，3 题执行流程失败。另有 1 题数据正确、摘要未回答用户点名的 CORE。下表按完整回答统计。
+
+| 专项 | 通过 | 主要问题 |
+|---|---:|---|
+| 多表 | 6/10 | 明细与月报口径混用 |
+| 去重 | 2/4 | 仅统计明细订单号可能包含订单头范围外的记录 |
+| 复杂筛选 | 4/10 | 单笔金额门槛被应用到商品行，追问丢条件 |
+| 多轮追问 | 0/4 | 改月份时丢失原国家或年份 |
+| 分组与文字 | 3/6 | 摘要只提极值，漏掉指定的中间分组 |
+
+此后本地修正了分组摘要和追问上下文，未重新调用模型。离线回退对这 20 题发起 14 次澄清，6 次模型不可用，完整通过 0 题。
+
+### 复现业务评测
+
+```bash
+# 离线运行三轮会话
+apps/api/.venv/bin/python scripts/eval/run_eval.py --suite scripts/eval/golden_uci_business.json --case-id conversation_germany_3 --out-dir scripts/eval/reports/conversation
+# 在线运行会发送样例上下文并产生模型费用。仅在获得授权后使用。
+apps/api/.venv/bin/python scripts/eval/run_eval.py --suite scripts/eval/golden_uci_business.json --live-llm --local-embeddings --out-dir scripts/eval/reports/business-live
+```
 
 ## 3. 常用运行命令
 
@@ -45,7 +63,7 @@ apps/api/.venv/bin/python scripts/eval/run_eval.py --profile full_v15
 apps/api/.venv/bin/python scripts/eval/run_eval.py --run-ablations --out-dir scripts/eval/reports/ablations
 ```
 
-### 对接真实在线服务（含阿里云百炼实测模型与 LLM-as-Judge）
+### 对接已有服务
 ```bash
 apps/api/.venv/bin/python scripts/eval/run_eval.py \
   --base-url http://127.0.0.1:8000 \

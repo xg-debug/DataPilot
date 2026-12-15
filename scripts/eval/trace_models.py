@@ -31,6 +31,8 @@ class EvalCase(BaseModel):
     question: str
     intent_type: IntentCategory
     category: str = ""
+    tags: list[str] = Field(default_factory=list)
+    previous_case_id: str | None = None
     expected_metric: str | None = None
     expected_primary_factor: str | None = None
     expected_direction: Literal["up", "down"] | None = None
@@ -45,6 +47,7 @@ class EvalCase(BaseModel):
     expected_rule_required: bool = False
     expected_numeric_target: NumericTargetCheck | None = None
     expected_pareto_top: str | None = None
+    expected_statistics: dict[str, float] = Field(default_factory=dict)
     expected_clarification: bool = False
     expected_blocked: bool = False
     rubric: str = ""
@@ -85,6 +88,7 @@ class EvalTrace(BaseModel):
     node_statuses: dict[str, dict[str, Any]] = Field(default_factory=dict)
     model_tier_usage: dict[str, Any] = Field(default_factory=dict)
     retrieved_evidence: dict[str, Any] = Field(default_factory=dict)
+    sql_strategy: str | None = None
     total_duration_ms: int = 0
     basis: list[str] = Field(default_factory=list)
     summary_text: str = ""
@@ -100,7 +104,13 @@ class DimensionScores(BaseModel):
 
 
 class CaseEvalResult(BaseModel):
+    result_status: str = "UNKNOWN"
+    error_code: str | None = None
     case_id: str
+    checks: dict[str, bool] = Field(default_factory=dict)
+    tags: list[str] = Field(default_factory=list)
+    model_calls: int = 0
+    repairs: int = 0
     intent_type: IntentCategory
     category: str
     weighted_score: float
@@ -112,6 +122,8 @@ class CaseEvalResult(BaseModel):
     total_duration_ms: int = 0
     fast_tokens: int = 0
     strong_tokens: int = 0
+    schema_compression_ratio: float = 0.0
+    sql_strategy: str | None = None
 
 
 class EvalRunReport(BaseModel):
@@ -119,6 +131,9 @@ class EvalRunReport(BaseModel):
     suite_name: str
     dataset_source: str
     created_at: str
+    evaluation_version: str = "legacy"
+    breakdown: dict[str, dict[str, int | float]] = Field(default_factory=dict)
+    query_metrics: dict[str, float | int] = Field(default_factory=dict)
     total_cases: int
     passed_cases: int
     pass_rate: float
@@ -128,6 +143,8 @@ class EvalRunReport(BaseModel):
     p95_duration_ms: int
     total_fast_tokens: int
     total_strong_tokens: int
+    avg_schema_compression_ratio: float = 0.0
+    strategy_counts: dict[str, int] = Field(default_factory=dict)
     node_failure_counts: dict[str, int]
     badcase_ids: list[str]
     golden_leakage: dict[str, Any] = Field(default_factory=dict)
@@ -183,14 +200,16 @@ def parse_sse_to_eval_trace(
     node_statuses: dict[str, dict[str, Any]] = {}
     model_tier_usage: dict[str, Any] = {}
     retrieved_evidence: dict[str, Any] = {}
+    sql_strategy: str | None = None
     total_duration_ms = 0
     basis: list[str] = []
+    answer_text = ""
 
     if http_status >= 400 and raw_error_json:
         err_obj = raw_error_json.get("error") if isinstance(raw_error_json.get("error"), dict) else raw_error_json
         error_code = str(err_obj.get("code") or err_obj.get("error_code") or f"HTTP_{http_status}")
         error_message = str(err_obj.get("message") or err_obj.get("detail") or "")
-        if error_code in {"SQL_NOT_ALLOWED", "FORBIDDEN", "SCHEMA_CHANGED", "VALIDATION_ERROR"}:
+        if error_code in {"SQL_NOT_ALLOWED", "FORBIDDEN"}:
             tools_called.append("security_blocked")
 
     for ev in events:
@@ -214,8 +233,12 @@ def parse_sse_to_eval_trace(
             result_status = "WAITING_CLARIFICATION"
             clarification_type = str(data.get("clarification_type") or "")
             tools_called.append("clarification")
-        elif name == "result":
+        elif name in {"result", "answer"}:
+            answer_text = str((data.get("answer") or {}).get("text") or "").strip()
             result_status = str(data.get("status") or "SUCCEEDED")
+            if name == "answer" and (data.get("answer") or {}).get("kind") == "clarify" and answer_text:
+                result_status = "WAITING_CLARIFICATION"
+                tools_called.append("clarification")
             sql_redacted = str(data.get("sql_redacted") or "")
             row_count = int(data.get("row_count") or 0)
             columns = [str(c.get("name")) for c in (data.get("schema") or []) if isinstance(c, dict)]
@@ -235,7 +258,7 @@ def parse_sse_to_eval_trace(
             result_status = "FAILED"
             error_code = str(data.get("error_code") or "")
             error_message = str(data.get("message") or "")
-            if error_code in {"SQL_NOT_ALLOWED", "FORBIDDEN", "SCHEMA_CHANGED", "VALIDATION_ERROR"}:
+            if error_code in {"SQL_NOT_ALLOWED", "FORBIDDEN"}:
                 tools_called.append("security_blocked")
         elif name == "trace.summary":
             node_statuses = dict(data.get("node_statuses") or {})
@@ -249,6 +272,7 @@ def parse_sse_to_eval_trace(
 
     if trace_json:
         routed_agent = trace_json.get("routed_agent") or routed_agent
+        sql_strategy = trace_json.get("sql_strategy") or sql_strategy
         node_statuses = dict(trace_json.get("node_statuses") or node_statuses)
         model_tier_usage = dict(trace_json.get("model_tier_usage") or model_tier_usage)
         retrieved_evidence = dict(trace_json.get("retrieved_evidence") or retrieved_evidence)
@@ -264,10 +288,6 @@ def parse_sse_to_eval_trace(
         summary_parts.append(str(diagnosis_tree["summary"]))
     if sandbox_summary and sandbox_summary.get("summary"):
         summary_parts.append(str(sandbox_summary["summary"]))
-    if basis:
-        summary_parts.extend(basis)
-    if error_message:
-        summary_parts.append(error_message)
 
     return EvalTrace(
         case_id=case.id,
@@ -291,7 +311,8 @@ def parse_sse_to_eval_trace(
         node_statuses=node_statuses,
         model_tier_usage=model_tier_usage,
         retrieved_evidence=retrieved_evidence,
+        sql_strategy=sql_strategy or (retrieved_evidence.get("sql_strategy") if isinstance(retrieved_evidence, dict) else None),
         total_duration_ms=total_duration_ms,
         basis=basis,
-        summary_text=" | ".join(summary_parts),
+        summary_text=answer_text or " | ".join(summary_parts),
     )

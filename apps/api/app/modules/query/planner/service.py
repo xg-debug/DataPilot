@@ -13,9 +13,11 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.errors import AppError, ErrorCode
 from app.modules.datasets.models import Dataset, DatasetField, DatasetTable
+from app.modules.query.planner.paths import paths_from, unique_path
 from app.modules.query.schemas import (
     DimensionRef,
     FilterCondition,
+    MetricCalculation,
     MetricRef,
     OrderBySpec,
     ResolvedQueryPlan,
@@ -98,7 +100,7 @@ _CODE_EXEC_ESCAPE_RE = re.compile(
 _UNRESOLVED_KPI_SUFFIX_RE = re.compile(
     r"([\u4e00-\u9fff]{2,8}(?:率|贡献度|指数|系数|坪效|人效))"
 )
-_IGNORED_KPI_SUFFIX_WORDS = frozenset({"概率", "频率", "变化率", "增长率"})
+_IGNORED_KPI_SUFFIX_WORDS = frozenset({"概率", "频率", "变化率", "增长率", "环比增长率", "同比增长率"})
 
 _FREEFORM_COMPLEX_HINTS: tuple[str, ...] = (
     "同比",
@@ -107,7 +109,23 @@ _FREEFORM_COMPLEX_HINTS: tuple[str, ...] = (
     "百分比",
     "累计",
     "窗口",
+    "排名",
+    "rank",
+    "row_number",
+    "dense_rank",
+    "移动平均",
     "子查询",
+    "高于平均",
+    "低于平均",
+    "均值以上",
+    "均值以下",
+    "留存",
+    "cohort",
+    "多阶段",
+    "各期对比",
+    "同期对比",
+    "join",
+    "关联",
     "相关性",
     "中位数",
     "分位数",
@@ -177,6 +195,16 @@ def _norm(text: str) -> str:
     return re.sub(r"\s+", "", text.strip().lower())
 
 
+def _contains_token(text_lower: str, text_norm: str, token: str) -> bool:
+    t_low = token.strip().lower()
+    if len(t_low) < 2:
+        return False
+    if re.fullmatch(r"[a-z0-9_]+", t_low):
+        return re.search(rf"(?<![a-z0-9_]){re.escape(t_low)}(?![a-z0-9_])", text_lower) is not None
+    t_norm = _norm(token)
+    return t_low in text_lower or (bool(t_norm) and t_norm in text_norm)
+
+
 def _match_field_in_text(
     text_lower: str,
     text_norm: str,
@@ -199,11 +227,7 @@ def _match_field_in_text(
             *term_field_map.get(fid, []),
         ]
         for cand in names:
-            c_low = cand.strip().lower()
-            c_norm = _norm(cand)
-            if not c_low or len(c_low) < 2:
-                continue
-            if c_low in text_lower or (c_norm and c_norm in text_norm):
+            if _contains_token(text_lower, text_norm, cand):
                 if fid not in seen_ids:
                     matched.append(fld)
                     seen_ids.add(fid)
@@ -295,32 +319,18 @@ def _find_join_relations(
     target_table_ids: Sequence[str],
     relations_by_id: Dict[str, Dict[str, Any]],
 ) -> List[str]:
-    join_ids: List[str] = []
-    connected = {base_table_id}
-    needed = set(target_table_ids) - connected
-    if not needed:
-        return join_ids
-
-    progress = True
-    while needed and progress:
-        progress = False
-        for rel_id, rel in relations_by_id.items():
-            lt = str(rel.get("left_table_id") or "")
-            rt = str(rel.get("right_table_id") or "")
-            if lt in connected and rt in needed:
-                join_ids.append(rel_id)
-                connected.add(rt)
-                needed.remove(rt)
-                progress = True
-            elif rt in connected and lt in needed:
-                join_ids.append(rel_id)
-                connected.add(lt)
-                needed.remove(lt)
-                progress = True
+    parents = paths_from(base_table_id, relations_by_id)
+    join_ids = []
+    for target in sorted(set(target_table_ids)):
+        path = unique_path(base_table_id, target, parents)
+        if path is None:
+            # An incomplete plan cannot be compiled. Explicit model SQL is checked separately.
+            return []
+        join_ids.extend(rid for rid in path if rid not in join_ids)
     return join_ids
 
 
-def build_planner_context(db: Session, dataset: Dataset, dialect: str) -> PlannerContext:
+def build_planner_context(db: Session, dataset: Dataset, dialect: str, table_ids=()) -> PlannerContext:
     trusted = get_trusted_semantic_context(db, dataset.id)
     table_rows = db.scalars(
         select(DatasetTable).where(
@@ -328,6 +338,21 @@ def build_planner_context(db: Session, dataset: Dataset, dialect: str) -> Planne
             DatasetTable.is_active.is_(True),
         )
     ).all()
+    if table_ids:
+        selected = set(table_ids)
+        table_rows = [t for t in table_rows if str(t.id) in selected]
+        if len(table_rows) != len(selected):
+            raise AppError(code=ErrorCode.DATASET_NOT_FOUND, status_code=404,
+                           message="所选表不可用，请重新选择问数范围。")
+        for key in ("fields", "metrics", "rules"):
+            trusted[key] = [item for item in trusted[key] if str(item["table_id"]) in selected]
+        trusted["relations"] = [
+            r for r in trusted["relations"]
+            if {str(r["left_table_id"]), str(r["right_table_id"])} <= selected
+        ]
+        targets = selected | {str(v["id"]) for k in ("fields", "metrics") for v in trusted[k]}
+        trusted["terms"] = [t for t in trusted["terms"] if str(t["target_id"]) in targets]
+        trusted["sql_examples"] = []
     forbidden_rows = db.scalars(
         select(DatasetField)
         .join(DatasetTable, DatasetField.table_id == DatasetTable.id)
@@ -366,6 +391,7 @@ def build_planner_context(db: Session, dataset: Dataset, dialect: str) -> Planne
             "physical_schema": None if dialect == "sqlite" else t.physical_schema,
             "physical_name": t.physical_name,
             "display_name": t.display_name,
+            "comment": (t.comment or "")[:200],
             "columns": [
                 {
                     "id": str(c["id"]),
@@ -406,23 +432,9 @@ def build_planner_context(db: Session, dataset: Dataset, dialect: str) -> Planne
     )
 
 
-def resolve_query_plan(
-    db: Session,
-    *,
-    dataset: Dataset,
-    dialect: str,
-    question: str,
-    previous_plan: Optional[ResolvedQueryPlan] = None,
-    clarification_answer: Optional[str] = None,
-    clarification_selection: Optional[Dict[str, Any]] = None,
-) -> PlanningOutcome:
-    """Resolve natural language question into a semantic ID-bound ResolvedQueryPlan or clarification."""
-    settings = get_settings()
-    context = build_planner_context(db, dataset, dialect)
-    combined_text = question if not clarification_answer else f"{question}\n{clarification_answer}"
+def validate_question(context: PlannerContext, combined_text: str) -> None:
     text_lower = combined_text.lower()
     text_norm = _norm(combined_text)
-
     if not context.tables_by_id:
         raise AppError(
             code=ErrorCode.VALIDATION_ERROR,
@@ -472,6 +484,30 @@ def resolve_query_plan(
             status_code=status.HTTP_403_FORBIDDEN,
         )
 
+
+def resolve_query_plan(
+    db: Session,
+    *,
+    dataset: Dataset,
+    dialect: str,
+    question: str,
+    context: Optional[PlannerContext] = None,
+    previous_plan: Optional[ResolvedQueryPlan] = None,
+    insight_field_id: Optional[str] = None,
+    calculation: Optional[MetricCalculation] = None,
+    analysis_metrics: Sequence[str] = (),
+    analysis_group: Optional[str] = None,
+    clarification_answer: Optional[str] = None,
+    clarification_selection: Optional[Dict[str, Any]] = None,
+) -> PlanningOutcome:
+    """Resolve natural language question into a semantic ID-bound ResolvedQueryPlan or clarification."""
+    settings = get_settings()
+    context = context or build_planner_context(db, dataset, dialect)
+    combined_text = question if not clarification_answer else f"{question}\n{clarification_answer}"
+    text_lower = combined_text.lower()
+    text_norm = _norm(combined_text)
+    validate_question(context, combined_text)
+
     # 3. Check unconfirmed/affected metrics (DRAFT / NEEDS_REVALIDATION) -> AC-14
     selection = clarification_selection or {}
     confirmed_temporary = bool(selection.get("temporary_metric")) or (
@@ -484,6 +520,7 @@ def resolve_query_plan(
             MetricDefinition.status.in_(["DRAFT", "NEEDS_REVALIDATION"]),
         )
     ).all()
+    unapproved_metrics = [um for um in unapproved_metrics if str(um.table_id) in context.tables_by_id]
     for um in unapproved_metrics:
         m_name_low = um.name.strip().lower()
         if (
@@ -526,17 +563,41 @@ def resolve_query_plan(
             aliases = [str(term.get("name") or "")] + [str(a) for a in term.get("aliases") or []]
             metric_aliases.setdefault(str(term["target_id"]), []).extend(a for a in aliases if a)
 
+    metric_match_candidates: List[tuple[int, str, str, Dict[str, Any]]] = []
     for metric in context.metrics_by_id.values():
         mid = str(metric["id"])
         names = [str(metric.get("name") or ""), *metric_aliases.get(mid, [])]
         for nm in names:
             nm_low = nm.strip().lower()
-            if len(nm_low) >= 2 and (nm_low in text_lower or _norm(nm_low) in text_norm):
-                matched_active_metrics.append(metric)
-                break
+            if _contains_token(text_lower, text_norm, nm_low):
+                metric_match_candidates.append((len(nm_low), nm_low, _norm(nm), metric))
+
+    metric_match_candidates.sort(key=lambda item: item[0], reverse=True)
+    remaining_lower = text_lower
+    remaining_norm = text_norm
+    seen_metric_ids: set[str] = set()
+    for _mlen, nm_low, nm_norm, metric in metric_match_candidates:
+        mid = str(metric["id"])
+        if mid in seen_metric_ids:
+            continue
+        if _contains_token(remaining_lower, remaining_norm, nm_low):
+            matched_active_metrics.append(metric)
+            seen_metric_ids.add(mid)
+            remaining_lower = remaining_lower.replace(nm_low, " ")
+            if nm_norm:
+                remaining_norm = remaining_norm.replace(nm_norm, " ")
+
+    if analysis_metrics:
+        # A specialist can resolve an alias, but cannot replace a metric explicitly named by the user.
+        names = {n.strip().casefold() for n in analysis_metrics if n.strip()}
+        selected = [m for m in context.metrics_by_id.values() if m["name"].casefold() in names]
+        if len(selected) != 1 or len(names) != 1 or (matched_active_metrics and matched_active_metrics != selected):
+            raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422,
+                           message="问题与分析指标不一致，请指定一个已启用的指标。")
+        matched_active_metrics = selected
 
     for kpi_kw in _UNCONFIGURED_KPI_PHRASES:
-        if kpi_kw in text_lower and not matched_active_metrics and not confirmed_temporary:
+        if _contains_token(text_lower, text_norm, kpi_kw) and not matched_active_metrics and not confirmed_temporary:
             return PlanningOutcome(
                 plan=None,
                 context=context,
@@ -596,8 +657,7 @@ def resolve_query_plan(
     limit_val, limit_explicit = _extract_limit(text_lower, settings.result_initial_rows)
     base_table_id: Optional[str] = None
 
-    reset_previous = any(tok in text_lower for tok in ("全部", "所有", "重置条件"))
-    if previous_plan is not None and not reset_previous:
+    if previous_plan is not None:
         base_table_id = previous_plan.base_table_id
         metric_refs = list(previous_plan.metric_refs)
         dimensions = list(previous_plan.dimensions)
@@ -648,9 +708,9 @@ def resolve_query_plan(
         for m in matched_active_metrics:
             basis.append(f"绑定指标: {m['name']}")
 
-    # Match fields across allowed fields
+    # Match fields across allowed fields (mask matched metric names so compound KPIs like 订单头GMV don't match shadow columns on other tables)
     all_allowed_fields = list(context.allowed_fields_by_id.values())
-    mentioned_fields = _match_field_in_text(text_lower, text_norm, all_allowed_fields, context.terms)
+    mentioned_fields = _match_field_in_text(remaining_lower, remaining_norm, all_allowed_fields, context.terms)
 
     # Pick base_table_id if still unset
     if base_table_id is None:
@@ -662,6 +722,25 @@ def resolve_query_plan(
 
     # Extract filters from question (append/replace matching field_id in follow-up)
     new_filters = _extract_filters(combined_text, all_allowed_fields, context.terms)
+    if calculation:
+        from app.modules.query.planner.calculation import bind_calculation
+
+        calc_binding = bind_calculation(context, calculation)
+    if calculation and calculation.operation != "group":
+        # A target such as "渠道为 App" must not filter out the other groups
+        # before computing a share, rank or cumulative sum. Preserve prior scope.
+        _, _, calc_dims = calc_binding
+        targets = [flt for flt in new_filters if flt.field_id == calc_dims[-1].field_id and flt.op == "eq"]
+        if targets:
+            target = targets[0]
+            if len(targets) > 1 or (
+                calculation.focus is not None and str(target.value).casefold() != str(calculation.focus).casefold()
+            ):
+                raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422,
+                               message="查看对象与分组条件不一致，请明确要查看的分组。")
+            if calculation.focus is None:
+                calculation.focus = target.value
+            new_filters.remove(target)
     if new_filters:
         existing_filter_fields = {f.field_id for f in new_filters}
         filters = [f for f in filters if f.field_id not in existing_filter_fields] + new_filters
@@ -688,16 +767,38 @@ def resolve_query_plan(
     }
     filter_field_ids = {f.field_id for f in new_filters}
 
-    # Prefer fields residing on base_table_id when multiple sheets share column names
+    # Prefer fields on base_table_id, then explicitly mentioned/relation-connected tables
     base_table_field_keys = {
         (str(f.get("physical_name") or "").lower(), str(f.get("display_name") or "").lower())
         for f in mentioned_fields
         if str(f.get("table_id")) == base_table_id
     }
+    explicit_table_ids = {
+        tid
+        for tid, tbl in context.tables_by_id.items()
+        if _contains_token(text_lower, text_norm, tbl.display_name)
+        or _contains_token(text_lower, text_norm, tbl.physical_name)
+    }
+    relation_neighbor_ids: set[str] = set()
+    for rel in context.relations_by_id.values():
+        lt = str(rel.get("left_table_id") or "")
+        rt = str(rel.get("right_table_id") or "")
+        if lt == base_table_id and rt:
+            relation_neighbor_ids.add(rt)
+        elif rt == base_table_id and lt:
+            relation_neighbor_ids.add(lt)
     seen_dim_phys: set[str] = set()
     ordered_fields = sorted(
         mentioned_fields,
-        key=lambda f: 0 if str(f.get("table_id")) == base_table_id else 1,
+        key=lambda f: (
+            0
+            if str(f.get("table_id")) == base_table_id
+            else (
+                1
+                if str(f.get("table_id")) in explicit_table_ids
+                else (2 if str(f.get("table_id")) in relation_neighbor_ids else 3)
+            )
+        ),
     )
     for fld in ordered_fields:
         fid = str(fld["id"])
@@ -786,6 +887,35 @@ def resolve_query_plan(
             )
             basis.append(f"时间范围: {tf['display_name']} ({time_expr})")
 
+    if analysis_group:
+        candidates = [f for f in all_allowed_fields
+                      if not f.get("sensitive_risk_reason") and analysis_group.casefold() in
+                      {f["physical_name"].casefold(), f["display_name"].casefold()}]
+        direct = [f for f in candidates if str(f["table_id"]) == base_table_id]
+        choices = direct or candidates
+        if len(choices) != 1 or (new_dims and str(choices[0]["id"]) not in {d.field_id for d in new_dims}):
+            raise AppError(code=ErrorCode.VALIDATION_ERROR, status_code=422,
+                           message="无法唯一确定要统计的分组，请确认分组字段。")
+        dimensions = [DimensionRef(field_id=str(choices[0]["id"]))]
+        order_by = []
+
+    if calculation:
+        base_table_id, metric_refs, dimensions = calc_binding
+        order_by = []
+        is_temporary_metric = False
+        limit_val = min(settings.result_cache_max_rows, 10000)
+        basis = [f"按已确认指标汇总：{calculation.metric}"]
+    if insight_field_id:
+        # Bind before join resolution and mandatory business filters, never interpolate model text.
+        field_info = context.allowed_fields_by_id[insight_field_id]
+        base_table_id = str(field_info["table_id"])
+        dimensions = [DimensionRef(field_id=insight_field_id)]
+        metric_refs = []
+        is_temporary_metric = False
+        order_by = [OrderBySpec(target="record_count")]
+        limit_val = settings.result_initial_rows
+        basis.append(f"按{field_info['display_name']}比较记录数")
+
     # Resolve joins across referenced tables
     referenced_table_ids = [base_table_id]
     for mr in metric_refs:
@@ -811,6 +941,9 @@ def resolve_query_plan(
 
     # Inject active table-level mandatory business rules (FR-13 / AC-62)
     involved_table_ids = {base_table_id, *referenced_table_ids}
+    for rid in join_relation_ids:
+        rel = context.relations_by_id[rid]
+        involved_table_ids.update((str(rel["left_table_id"]), str(rel["right_table_id"])))
     existing_filter_sigs = {
         (f.field_id, f.op, json.dumps(f.value, sort_keys=True, default=str))
         if isinstance(f.value, (list, dict))
@@ -863,6 +996,7 @@ def resolve_query_plan(
         execution_domain_id=f"domain_{dataset.source_type.lower()}",
         query_type=query_type,
         base_table_id=base_table_id,
+        calculation=calculation,
         metric_refs=metric_refs,
         dimensions=dimensions,
         filters=filters,
@@ -881,7 +1015,7 @@ def resolve_query_plan(
     has_complex_phrase = any(tok in text_lower for tok in _FREEFORM_COMPLEX_HINTS)
     # If temporary metric has no deterministic field binding, or complex analytical question, or unrecognized NL without metrics/filters/dims/detail intent -> S1
     unresolved_temp = is_temporary_metric and not metric_refs
-    needs_freeform_s1 = bool(
+    needs_freeform_s1 = not calculation and not insight_field_id and bool(
         has_complex_phrase
         or unresolved_temp
         or (not metric_refs and not dimensions and not filters and not time_range and not detail_intents)

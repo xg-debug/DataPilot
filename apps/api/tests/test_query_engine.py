@@ -158,6 +158,104 @@ def _create_sales_csv_dataset(
     return dataset_id, field_map, qualified_table
 
 
+def test_answer_routing_history_and_evidence(client, mail_sender, monkeypatch):
+    from app.modules.query.answers import summarize
+
+    headers = _register_and_login(client, mail_sender, "answers@example.com")
+    ds, fields, _ = _create_sales_csv_dataset(client, headers)
+    sid = client.post("/api/v1/sessions", headers=headers, json={"dataset_id": ds}).json()["id"]
+    intro_response = {"action": "answer", "text": "交易数据"}
+    choices = iter([intro_response, {"action": "answer", "tool": "quality"},
+                    {"action": "answer", "tool": "definition"},
+                    {"action": "answer", "text": "可以比较渠道结构。", "suggestions": ["按渠道统计充值金额"]},
+                    {"action": "query", "tool": "compile"}, intro_response])
+
+    class Model:
+        def complete_json(self, *, user_prompt, **kwargs):
+            assert "手机号" not in user_prompt and "活跃利润" not in user_prompt
+            if "trusted_schema" in user_prompt:
+                return {"parsed": next(choices)}
+            return {"parsed": {}}
+
+    monkeypatch.setitem(app.dependency_overrides, get_llm_client, Model)
+
+    def no_retrieval(*args, **kwargs):
+        pytest.fail("Unexpected hybrid search")
+
+    monkeypatch.setattr("app.modules.query.streaming.service.hybrid_retrieve", no_retrieval)
+
+    def ask(q, rid=None):
+        resp = client.post("/api/v1/query/stream", headers=headers, json={
+            "session_id": sid, "dataset_id": ds, "question": q,
+            "client_request_id": rid or uuid.uuid4().hex,
+        })
+        assert resp.status_code == 200, resp.text
+        return next(e["data"] for e in _parse_sse_events(resp.text)
+                    if e["event"] in {"answer", "result"})
+
+    q = "这些数据是哪个方面的？"
+    rid = uuid.uuid4().hex
+    intro = ask(q, rid)
+    assert intro == ask(q, rid)
+    assert "result_id" not in intro and intro["answer"]["kind"] == "overview"
+    assert "交易" in intro["answer"]["text"] and "手机号" not in str(intro)
+    feedback = client.post(f"/api/v1/query/{intro['turn_id']}/feedback", headers=headers,
+                           json={"feedback_type": "accurate"})
+    assert feedback.status_code == 201 and feedback.json()["execution_id"] is None
+    assert "缺失" in ask("检查数据质量")["answer"]["text"]
+    assert ask("渠道是什么意思？")["answer"]["kind"] == "definition"
+    assert ask("可以做什么分析？")["answer"]["suggestions"]
+    result = ask("按渠道统计充值金额")
+    assert "App" in result["answer"]["text"] and "300" in result["answer"]["text"]
+    assert "66.7%" in result["answer"]["text"]
+    ask(q)
+    class Suggestions:
+        def complete_json(self, *, user_prompt, **kwargs):
+            assert "App" not in user_prompt and "手机号" not in user_prompt
+            if "trusted_schema" in user_prompt:
+                assert json.loads(user_prompt)["context"]["previous"]["questions"] == ["按渠道统计充值金额"]
+                assert json.loads(user_prompt)["context"]["previous"]["metrics"] == ["充值金额"]
+                return {"parsed": {"action": "analyze"}}
+            assert json.loads(user_prompt)["evidence"][0]["largest_share_in_result"] == 0.6667
+            return {"parsed": {"check": "不同地区是否也呈现类似的渠道差异？"}}
+
+    monkeypatch.setitem(app.dependency_overrides, get_llm_client, Suggestions)
+    interpretation = ask("刚才的结果说明了什么？")["answer"]
+    assert interpretation["source_turn_id"] == result["turn_id"]
+    assert "不同地区" in interpretation["text"]
+    history = f"/api/v1/sessions/{sid}"
+    turns = client.get(history, headers=headers).json()["turns"]
+    assert turns[0]["answer"] == intro["answer"] and turns[0]["result"] is None
+    client.patch(f"/api/v1/datasets/{ds}/fields/{fields['channel']}", headers=headers,
+                 json={"is_query_allowed": False})
+    assert client.get(history, headers=headers).json()["turns"][0]["answer"]["kind"] == "stale"
+    assert "离群" in summarize([{"x": n} for n in [1, 2, 3, 4, 100]],
+                            [{"name": "x", "type": "number"}], False)
+
+
+def test_trade_overview_metadata_only(client, mail_sender, monkeypatch):
+    headers = _register_and_login(client, mail_sender, "trade-overview@example.com")
+    class Model:
+        def complete_json(self, *, user_prompt, **kwargs):
+            if "trusted_schema" in user_prompt:
+                return {"parsed": {"action": "answer", "text": "推测是母婴商品交易数据，包含类目编码。"}}
+            raise TimeoutError
+
+    monkeypatch.setitem(app.dependency_overrides, get_llm_client, Model)
+    ds = client.post(
+        "/api/v1/datasets/import", headers=headers,
+        data={"name": "(sample)sam_tianchi_mum_baby_trade_history", "encoding": "UTF-8"},
+        files={"file": ("trade.csv", b"user_id,auction_id,cat_id,cat1,property\n1,2,3,4,privatevalue", "text/csv")},
+    ).json()["id"]
+    sid = client.post("/api/v1/sessions", headers=headers, json={"dataset_id": ds}).json()["id"]
+    resp = client.post("/api/v1/query/stream", headers=headers, json={
+        "dataset_id": ds, "session_id": sid, "question": "这些数据是哪个方面的？",
+        "client_request_id": uuid.uuid4().hex,
+    })
+    assert "母婴商品交易" in resp.text and "类目编码" in resp.text
+    assert "privatevalue" not in resp.text and "event: result" not in resp.text
+
+
 def test_s0_direct_sse_stream_result_and_cross_user_isolation(
     client: TestClient,
     mail_sender: InMemoryMailSender,
@@ -773,3 +871,308 @@ def test_mysql_readonly_query_execution_with_mock_runner(
     assert res["preview_rows"] == [{"渠道": "App", "充值金额": 999}]
     assert len(mysql_query_runner.calls) == 1
     assert "SELECT" in mysql_query_runner.calls[0]["sql_text"].upper()
+
+def test_model_selected_exploration(client, mail_sender, monkeypatch):
+    headers = _register_and_login(client, mail_sender, "modelinsight@example.com")
+    ds, _, _ = _create_sales_csv_dataset(client, headers, num_extra_rows=220)
+    sid = client.post("/api/v1/sessions", headers=headers, json={"dataset_id": ds}).json()["id"]
+    choices = iter(["渠道", "手机号", "地区"])
+
+    class Model:
+        def complete_json(self, *, user_prompt, tier, **kwargs):
+            payload = json.loads(user_prompt)
+            assert "手机号" not in user_prompt and "MiniProg" not in user_prompt
+            if "trusted_schema" in payload:
+                return {"parsed": {"action": "query", "tool": "distribution", "group_by": next(choices)}}
+            if payload["dimensions"] == ["渠道"] and not payload["additional"]:
+                return {"parsed": {"next_group": "地区"}}
+            if payload["dimensions"] == ["渠道"]:
+                assert payload["additional"][0]["groups"] == 3
+                assert "地区" not in payload["available_groups"]
+            assert payload["evidence"][0]["groups"] <= 3
+            return {"parsed": {"interpretation": "记录集中在少数分组，不能据此判断销售额。"}}
+
+    monkeypatch.setitem(app.dependency_overrides, get_llm_client, Model)
+
+    def ask(q):
+        resp = client.post("/api/v1/query/stream", headers=headers, json={
+            "session_id": sid, "dataset_id": ds, "question": q,
+            "client_request_id": uuid.uuid4().hex,
+        })
+        assert resp.status_code == 200, resp.text
+        return next(e["data"] for e in _parse_sse_events(resp.text) if e["event"] in {"answer", "result"})
+
+    result = ask("从里面的数据可以看出什么？")
+    assert result["answer"]["kind"] == "insight"
+    assert result["row_count"] == 3
+    assert "223 条" in result["answer"]["text"] and "MiniProg" in result["answer"]["text"]
+    assert "记录集中" in result["answer"]["text"] and "按 地区" in result["answer"]["text"]
+    invalid = ask("这些数据是哪个方面的？")
+    assert invalid["answer"]["kind"] == "clarify" and "result_id" not in invalid
+    assert ask("这些数据是哪个方面的？")["answer"]["dimensions"] == ["地区"]
+
+
+def test_compact_date_and_discrete_counts():
+    from app.modules.query.answers import summarize
+    from app.modules.query.execution.result_processor import infer_column_schema
+
+    rows = [{"day": 20150203, "buy_mount": n} for n in [1] * 174 + [2] * 25 + [16]]
+    schema = infer_column_schema(["day", "buy_mount"], rows)
+    assert schema[0]["type"] == "date"
+    text = summarize(rows, schema, True)
+    assert "离群" not in text and "day最高" not in text
+    assert infer_column_schema(["day"], [{"day": 20150230}])[0]["type"] == "number"
+
+
+def test_chat_probe_then_repair_wrong_grain(client, mail_sender, monkeypatch):
+    headers = _register_and_login(client, mail_sender, "chatprobe@example.com")
+    ds, fields, table = _create_sales_csv_dataset(client, headers)
+    sid = client.post("/api/v1/sessions", headers=headers, json={"dataset_id": ds}).json()["id"]
+    calls = []
+
+    class Model:
+        def complete_json(self, *, user_prompt, **kwargs):
+            data = json.loads(user_prompt)
+            assert "手机号" not in user_prompt and "App" not in user_prompt
+            calls.append("decision")
+            if "profile" not in data:
+                return {"parsed": {"action": "query", "probe_field_id": fields["channel"]}}
+            assert data["profile"] == {"field_id": fields["channel"], "non_null": 3, "distinct": 2}
+            # Executable, but omits the requested grouping.
+            return {"parsed": {"action": "query", "expected_shape": "grouped",
+                               "sql": f"SELECT SUM(amount) FROM {table}"}}
+
+        def generate_sql_candidate(self, *, user_prompt, **kwargs):
+            calls.append("repair")
+            data = json.loads(user_prompt)
+            assert "分组" in data["repair_instruction"]["error_feedback"]
+            assert data["evidence_notes"][0]["tool"] == "get_table_schema"
+            assert "手机号" not in user_prompt
+            return {"sql": f"SELECT channel, SUM(amount) AS total FROM {table} GROUP BY channel"}
+
+    monkeypatch.setitem(app.dependency_overrides, get_llm_client, Model)
+    resp = client.post("/api/v1/query/stream", headers=headers, json={
+        "session_id": sid, "dataset_id": ds, "question": "按渠道统计充值金额",
+        "client_request_id": uuid.uuid4().hex,
+    })
+    assert resp.status_code == 200, resp.text
+    events = _parse_sse_events(resp.text)
+    result = next(e["data"] for e in events if e["event"] == "result")
+    assert {r["channel"]: r["total"] for r in result["preview_rows"]} == {"App": 300, "Web": 150}
+    assert calls == ["decision", "decision", "repair"]
+    trace = next(e["data"] for e in events if e["event"] == "trace.summary")
+    assert trace["retrieved_evidence"]["repair_batches"] == 2
+    assert "SELECT" not in json.dumps(trace["intent"])
+
+    class Forbidden:
+        def complete_json(self, **kwargs):
+            return {"parsed": {"action": "query", "probe_field_id": fields["phone"]}}
+
+    monkeypatch.setitem(app.dependency_overrides, get_llm_client, Forbidden)
+    denied = client.post("/api/v1/query/stream", headers=headers, json={
+        "session_id": sid, "dataset_id": ds, "question": "继续分析",
+        "client_request_id": uuid.uuid4().hex,
+    })
+    assert "event: answer" in denied.text and "event: result" not in denied.text
+    assert fields["phone"] not in denied.text
+
+
+def test_chat_sql_contracts():
+    from types import SimpleNamespace
+
+    from app.modules.query.execution.sql_guard import validate_sql_candidate
+
+    fields = {key: {"physical_name": name, "table_id": tid} for key, name, tid in (
+        ("a", "category_id", "1"), ("b", "id", "2"), ("c", "amount", "1"), ("d", "state", "1"),
+    )}
+    ctx = SimpleNamespace(
+        tables_by_id={tid: SimpleNamespace(id=tid, physical_name=name, physical_schema="main")
+                      for tid, name in [("1", "sales"), ("2", "categories")]},
+        allowed_fields_by_id=fields, forbidden_fields=[],
+        allowed_fields_by_table={tid: [f for f in fields.values() if f["table_id"] == tid] for tid in ["1","2"]},
+        metrics_by_id={},
+        relations_by_id={"r": {"left_table_id":"1","right_table_id":"2",
+                                "join_keys":[{"left_field_id":"a","right_field_id":"b"}]}},
+        rules=[{"table_id":"1","filter_spec":[{"field_id":"d","op":"eq","value":"paid"}]}],
+    )
+    sql = "SELECT SUM(s.amount) FROM sales s JOIN categories c ON s.category_id=c.id WHERE s.state=:state"
+    for dialect in ("sqlite","mysql","postgresql"):
+        ctx.dialect = dialect
+        validate_sql_candidate(sql, {"state":"paid"}, ctx, model_query=True)
+        for broken in (sql.replace("s.category_id", "s.amount"), sql.split(" WHERE")[0],
+                       sql.replace("sales s","other.sales s"), sql.replace(":state",":missing"),
+                       sql.replace(":state","'cancelled'")):
+            with pytest.raises(AppError):
+                validate_sql_candidate(broken, {"state":"paid"}, ctx, model_query=True)
+
+
+def test_calculation_answer_and_evidence(client, mail_sender, monkeypatch):
+    headers = _register_and_login(client, mail_sender, "sharecalc@example.com")
+    ds, _, _ = _create_sales_csv_dataset(client, headers)
+    sid = client.post("/api/v1/sessions", headers=headers, json={"dataset_id": ds}).json()["id"]
+
+    class Model:
+        def complete_json(self, **kwargs):
+            return {"parsed": {"action": "query", "tool": "calculate", "calculation": {
+                "operation": "share", "metric": "充值金额", "dimension": "channel", "focus": "App"
+            }}}
+
+    monkeypatch.setitem(app.dependency_overrides, get_llm_client, Model)
+    resp = client.post("/api/v1/query/stream", headers=headers, json={
+        "session_id": sid, "dataset_id": ds, "question": "查看渠道为 App 的充值金额占比（输出列 portion）",
+        "client_request_id": uuid.uuid4().hex,
+    })
+    events = _parse_sse_events(resp.text)
+    result = next(e["data"] for e in events if e["event"] == "result")
+    answer = result["answer"]
+    assert "portion" in result["preview_rows"][0]
+    assert "66.67%" in answer["text"] and "300" in answer["text"]
+    facts = {f["label"]: f["value"] for f in answer["evidence"]["facts"]}
+    assert facts["计算后查看"] == "App" and "全部组" in facts["计算方式"]
+    assert facts["分组"] == "渠道" and not answer["evidence"]["truncated"]
+
+
+def test_live_steps_auto_statistics_and_followups(client, mail_sender, monkeypatch):
+    headers = _register_and_login(client, mail_sender, "streamsteps@example.com")
+    ds, _, table = _create_sales_csv_dataset(client, headers)
+    sid = client.post("/api/v1/sessions", headers=headers, json={"dataset_id": ds}).json()["id"]
+    calls = []
+
+    class Model:
+        def complete_json(self, *, user_prompt, **kwargs):
+            data = json.loads(user_prompt)
+            calls.append(data)
+            if "trusted_schema" not in data:
+                assert data["metric"] == "充值金额" and data["group_by"] == "channel"
+                assert "手机号" not in user_prompt and "SELECT" not in user_prompt
+                return {"parsed": {"statistic": "quantile", "scope_matches": True}}
+            question = data["question"]
+            if question == "介绍一下":
+                return {"parsed": {"action": "answer", "text": "这是按渠道和地区记录的充值数据。可分析充值金额。"}}
+            if question == "按渠道统计充值金额的中位数":
+                return {"parsed": {"action": "query", "sql":
+                    f"SELECT channel, total FROM (SELECT channel, SUM(amount) AS total FROM {table} GROUP BY channel) t"}}
+            if question == "只看地区为华东":
+                assert data["context"]["previous"]["operation"] == "quantile"
+                return {"parsed": {"action": "query", "tool": "statistics", "statistic": "quantile",
+                                   "inherit_previous": True}}
+            if question == "改看集中度":
+                prior = data["context"]["previous"]
+                assert prior["filter_fields"] == ["region"] and prior["dimensions"] == ["channel"]
+                return {"parsed": {"action": "query", "statistic": "pareto", "inherit_previous": True}}
+            if question == "口径冲突":
+                return {"parsed": {"action": "query", "tool": "statistics", "statistic": "quantile",
+                                   "metric_hints": ["未生效指标"], "group_by": "channel"}}
+            return {"parsed": {"action": "query", "statistic": "quantile",
+                               "group_by": "channel", "metric_hints": ["充值金额"]}}
+
+    monkeypatch.setitem(app.dependency_overrides, get_llm_client, Model)
+
+    def ask(q, fails=False):
+        res = client.post("/api/v1/query/stream", headers=headers, json={
+            "session_id": sid, "dataset_id": ds, "question": q, "live_updates": True,
+            "client_request_id": uuid.uuid4().hex,
+        })
+        assert res.status_code == 200 and res.headers["x-accel-buffering"] == "no"
+        events = _parse_sse_events(res.text)
+        assert events[0]["event"] == "stage"
+        chunks = [e["data"]["text"] for e in events if e["event"] == "answer.delta"]
+        if fails:
+            assert events[-1]["event"] == "error" and not chunks
+            return
+        final = next(e["data"] for e in events if e["event"] in {"answer", "result"})
+        assert "".join(chunks) == final["answer"]["text"]
+        assert all("SELECT" not in text for text in chunks)
+        return final
+
+    assert ask("介绍一下")["answer"]["kind"] == "overview"
+    assert "225" in ask("按渠道统计充值金额的中位数")["answer"]["text"]
+    assert "125" in ask("只看地区为华东")["answer"]["text"]
+    assert "60.0%" in ask("改看集中度")["answer"]["text"]
+    ask("口径冲突", fails=True)
+    assert "225" in ask("重新统计所有渠道")["answer"]["text"]
+    assert len(calls) == 7
+
+
+def test_live_stage_precedes_model_and_cancellation_releases_session(
+    client, mail_sender, concurrency_manager, monkeypatch
+):
+    from starlette.responses import StreamingResponse
+
+    headers = _register_and_login(client, mail_sender, "early-stage@example.com")
+    ds, _, _ = _create_sales_csv_dataset(client, headers)
+    sid = client.post("/api/v1/sessions", headers=headers, json={"dataset_id": ds}).json()["id"]
+    sent = []
+    stream_response = StreamingResponse.stream_response
+
+    async def record_send(self, send):
+        async def capture(message):
+            await send(message)
+            if message.get("body", b"").startswith(b"event: stage"):
+                sent.append(_parse_sse_events(message["body"].decode())[0]["data"]["turn_id"])
+        await stream_response(self, capture)
+
+    class Model:
+        def complete_json(self, **kwargs):
+            if sent:
+                concurrency_manager.mark_cancelled(uuid.UUID(sent[-1]))
+            return {"parsed": {"action": "answer", "text": "不应发送这条回答"}}
+
+    monkeypatch.setattr(StreamingResponse, "stream_response", record_send)
+    monkeypatch.setitem(app.dependency_overrides, get_llm_client, Model)
+    for _ in range(2):
+        resp = client.post("/api/v1/query/stream", headers=headers, json={
+            "session_id": sid, "dataset_id": ds, "question": "介绍数据",
+            "live_updates": True, "client_request_id": uuid.uuid4().hex,
+        })
+        assert resp.status_code == 200
+        events = _parse_sse_events(resp.text)
+        assert events[-1]["event"] == "cancelled" and "不应发送" not in resp.text
+    assert len(set(sent)) == 2
+
+
+def test_scope_clarification_action(client, mail_sender, monkeypatch):
+    headers = _register_and_login(client, mail_sender, "tablescope@example.com")
+    ds, _, _ = _create_sales_csv_dataset(client, headers)
+    sid = client.post("/api/v1/sessions", headers=headers, json={"dataset_id": ds}).json()["id"]
+    table = client.get(f"/api/v1/datasets/{ds}", headers=headers).json()["tables"][0]
+
+    class Model:
+        def complete_json(self, *, user_prompt, **kwargs):
+            schema = json.loads(user_prompt)["trusted_schema"]
+            assert [t["id"] for t in schema["tables"]] == [table["id"]]
+            return {"parsed": {"action": "clarify", "needs_tables": True, "missing_concepts": ["用户等级", "tier"], "text": "请补充用户表。"}}
+
+    monkeypatch.setitem(app.dependency_overrides, get_llm_client, Model)
+    response = client.post("/api/v1/query/stream", headers=headers, json={
+        "session_id": sid, "dataset_id": ds, "question": "按用户等级统计",
+        "client_request_id": uuid.uuid4().hex, "live_updates": True, "table_ids": [table["id"]],
+    })
+    events = _parse_sse_events(response.text)
+    assert next(e["data"] for e in events if e["event"] == "answer")["answer"]["needs_tables"]
+    history = client.get(f"/api/v1/sessions/{sid}", headers=headers).json()
+    assert history["turns"][-1]["answer"]["needs_tables"]
+    assert history["turns"][-1]["answer"]["missing_concepts"] == ["用户等级", "tier"]
+
+
+def test_freeform_answer_focuses_unique_aliased_group():
+    from types import SimpleNamespace
+
+    from app.modules.query.answers import result_answer
+
+    rows = [{"customer_level": k, "gmv": v} for k, v in [("VIP", 50), ("CORE", 25), ("STANDARD", 10)]]
+    data = {"preview_rows": rows, "row_count": 3, "schema": [
+        {"name": "customer_level", "type": "text"}, {"name": "gmv", "type": "number"},
+    ]}
+
+    def ask(question, limit=200):
+        return result_answer(
+            SimpleNamespace(schema_revision=1, semantic_revision=1),
+            SimpleNamespace(plan=SimpleNamespace(dimensions=[])), data, limit, False, question=question,
+        )["text"]
+
+    assert ask("CORE 客户贡献了多少？") == "CORE 的gmv为 25。"
+    assert "最高" in ask("比较 CORE 和 VIP")
+    assert "可能不完整" in ask("CORE", 3)
+    rows[0]["customer_level"] = "CORE"
+    assert "最高" in ask("CORE")

@@ -27,7 +27,7 @@ export interface QueryFeedbackItem {
 export async function submitQueryFeedback(
   queryId: string,
   payload: {
-    execution_id: string;
+    execution_id: string | null;
     feedback_type: 'accurate' | 'inaccurate';
     reason_type?: string;
     comment?: string;

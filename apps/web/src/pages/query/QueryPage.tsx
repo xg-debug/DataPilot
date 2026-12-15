@@ -1,3 +1,4 @@
+import { TableScope } from '../../components/TableScope';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -5,11 +6,11 @@ import {
   Alert,
   Button,
   Collapse,
+  Dropdown,
   Empty,
   Input,
   Modal,
   Popconfirm,
-  Progress,
   Radio,
   Select,
   Space,
@@ -117,6 +118,27 @@ function DataPilotAvatar({ size = 28 }: { size?: number }) {
   );
 }
 
+function ReplySteps({ steps, complete }: { steps: string[]; complete: boolean }) {
+  const [collapsed, setCollapsed] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const open = complete ? expanded : !collapsed;
+  const label = complete ? (open ? '收起分析过程' : '查看分析过程') : steps.at(-1) ?? '正在提交问题';
+  return (
+    <div className="dp-reply-steps">
+      <button type="button" aria-expanded={open} onClick={() => complete ? setExpanded(!expanded) : setCollapsed(!collapsed)}>
+        {complete ? <CheckOutlined /> : <span className="dp-step-pulse" />}
+        <span role="status">{label}</span>
+        <RightOutlined rotate={open ? 90 : 0} style={{ fontSize: 10 }} />
+      </button>
+      {open && steps.length > 0 && (
+        <ol>{steps.slice(0, complete ? steps.length : -1).map((step, index) => (
+          <li key={index}><CheckOutlined />{step}</li>
+        ))}</ol>
+      )}
+    </div>
+  );
+}
+
 function HistorySidebarIcon() {
   return (
     <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
@@ -133,6 +155,7 @@ export function QueryPage() {
   const navState = (location.state as LocationAskState | null) || null;
 
   const [activeSessionId, setActiveSessionId] = useState<string | undefined>(navState?.sessionId);
+  const [analysisMode, setAnalysisMode] = useState<'auto' | 'attribution' | 'pareto' | 'quantile'>('auto');
   const [questionInput, setQuestionInput] = useState('');
 
   // Shell & picker state
@@ -143,8 +166,13 @@ export function QueryPage() {
 
   // Streaming state
   const [isStreaming, setIsStreaming] = useState(false);
-  const [streamStage, setStreamStage] = useState<string>('');
-  const [streamProgress, setStreamProgress] = useState<number>(0);
+  const [pendingQuestion, setPendingQuestion] = useState('');
+  const [steps, setSteps] = useState<string[]>([]);
+  const [liveText, setLiveText] = useState('');
+  const [completedSteps, setCompletedSteps] = useState<Record<string, string[]>>({});
+  const addStep = useCallback((label: string) => {
+    setSteps((previous) => previous.at(-1) === label ? previous : [...previous, label]);
+  }, []);
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
   const [liveClarification, setLiveClarification] = useState<QueryClarificationPayload | null>(null);
   const [clarifyCustomInput, setClarifyCustomInput] = useState('');
@@ -176,7 +204,7 @@ export function QueryPage() {
   // Feedback modal
   const [fbTarget, setFbTarget] = useState<{
     turnId: string;
-    resultId: string;
+    resultId?: string;
     executionId: string | null;
     type: 'accurate' | 'inaccurate';
   } | null>(null);
@@ -245,6 +273,8 @@ export function QueryPage() {
     enabled: Boolean(activeSessionId),
   });
 
+  const [tableIds, setTableIds] = useState<string[]>([]);
+  useEffect(() => { setAnalysisMode('auto'); setTableIds([]); }, [activeSessionId]);
   const currentSession = sessionDetailQuery.data;
   const currentDataset = (datasetsQuery.data?.items || []).find(
     (d) => d.id === currentSession?.dataset_id
@@ -256,7 +286,13 @@ export function QueryPage() {
     if (activeSessionId) {
       messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [activeSessionId, currentSession?.turns.length, isStreaming, liveClarification, streamError]);
+  }, [activeSessionId, currentSession?.turns.length, isStreaming, liveClarification, streamError, steps.length]);
+
+  useEffect(() => {
+    if (!isStreaming && activeTurnId && steps.length && liveText && !streamError) {
+      setCompletedSteps(old => ({ ...old, [activeTurnId]: steps }));
+    }
+  }, [isStreaming, activeTurnId, steps, liveText, streamError]);
 
   const createSessionMutation = useMutation({
     mutationFn: (dsId: string) => createQuerySession(dsId),
@@ -292,6 +328,7 @@ export function QueryPage() {
 
   const handleAsk = useCallback(
     async (explicitQuestion?: string) => {
+      if (abortRef.current) return;
       const q = (explicitQuestion ?? questionInput).trim();
       if (!q) {
         message.warning('请输入分析问题');
@@ -304,16 +341,28 @@ export function QueryPage() {
 
       if (!explicitQuestion) {
         setQuestionInput('');
+        setAnalysisMode('auto');
       }
       setStreamError(null);
       setLiveClarification(null);
       setIsStreaming(true);
-      setStreamStage('正在规划并校验语义范围...');
-      setStreamProgress(15);
+      setActiveTurnId(null);
+      setPendingQuestion(q);
+      setLiveText('');
+      setSteps([]);
 
+      const restoreQuestion = () => {
+        if (!explicitQuestion && !ctrl.signal.aborted) {
+          setQuestionInput(q);
+          setAnalysisMode(analysisMode);
+        }
+      };
       const ctrl = new AbortController();
       abortRef.current = ctrl;
 
+      // Let the browser paint coalesced network chunks, without holding up long answers.
+      let paintDeadline = 0;
+      const animateReply = !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
       const latestPlanVersion =
         currentSession.turns
           ?.map((t) => t.plan_version)
@@ -326,61 +375,77 @@ export function QueryPage() {
             session_id: activeSessionId,
             dataset_id: currentSession.dataset_id,
             question: q,
+            table_ids: tableIds,
+            analysis_mode: explicitQuestion ? 'auto' : analysisMode,
             base_plan_version: latestPlanVersion,
             client_request_id: makeUuid(),
           },
           {
+            onDelta: async ({ turn_id, text }) => {
+              setActiveTurnId(turn_id);
+              setLiveText(old => old + text);
+              if (!paintDeadline) paintDeadline = performance.now() + 450;
+              if (animateReply && !document.hidden && performance.now() < paintDeadline) {
+                await new Promise<void>(resolve => {
+                  const fallback = window.setTimeout(resolve, 50);
+                  requestAnimationFrame(() => { clearTimeout(fallback); resolve(); });
+                });
+              }
+            },
             onStage: (ev) => {
               setActiveTurnId(ev.turn_id);
-              setStreamStage(ev.stage);
-              setStreamProgress(ev.progress);
+              addStep(ev.stage);
             },
             onClarification: (clar) => {
               setActiveTurnId(clar.turn_id);
               setLiveClarification(clar);
-              setStreamStage('等待用户澄清');
-              setStreamProgress(45);
+              addStep('等待补充条件');
             },
             onAttributionNode: (ev) => {
               setActiveTurnId(ev.turn_id);
-              setStreamStage(`正在分析驱动因子：${ev.node.label}`);
-              setStreamProgress(85);
+              if (ev.node.node_type === 'factor') addStep('核对各因素对变化的贡献');
             },
             onSandboxCompleted: (ev) => {
               setActiveTurnId(ev.turn_id);
-              setStreamStage('已完成深度统计计算');
-              setStreamProgress(95);
+              addStep('核对统计结果');
             },
             onTraceSummary: (trace) => {
               setTraceMap((prev) => ({ ...prev, [trace.turn_id]: trace }));
             },
+            onAnswer: ({ turn_id }) => {
+              setActiveTurnId(turn_id);
+
+            },
             onResult: (res: QueryResultPayload) => {
               setActiveTurnId(res.turn_id);
               setLiveClarification(null);
-              setStreamStage('查询完成');
-              setStreamProgress(100);
+
             },
             onCancelled: () => {
-              setStreamStage('已取消执行');
+              setLiveText('');
             },
             onError: (err) => {
-              setStreamError(`[${err.error_code}] ${err.message}`);
+              restoreQuestion();
+              setStreamError(err.message);
             },
           },
           ctrl.signal
         );
       } catch (err) {
         if ((err as Error).name !== 'AbortError') {
-          setStreamError(err instanceof ApiError ? `[${err.code}] ${err.message}` : (err as Error).message);
+          restoreQuestion();
+          setStreamError((err as Error).message);
         }
       } finally {
-        setIsStreaming(false);
-        abortRef.current = null;
-        void queryClient.invalidateQueries({ queryKey: ['session', activeSessionId] });
+        await queryClient.invalidateQueries({ queryKey: ['session', activeSessionId] });
+        if (abortRef.current === ctrl) {
+          abortRef.current = null;
+          setIsStreaming(false);
+        }
         void queryClient.invalidateQueries({ queryKey: ['sessions'] });
       }
     },
-    [questionInput, activeSessionId, currentSession, queryClient]
+    [questionInput, analysisMode, tableIds, activeSessionId, currentSession, queryClient, addStep]
   );
 
   // Trigger initial question from Workbench / Topbar once
@@ -407,8 +472,11 @@ export function QueryPage() {
     }
     setStreamError(null);
     setIsStreaming(true);
-    setStreamStage('正在根据澄清条件继续生成并执行...');
-    setStreamProgress(60);
+    setActiveTurnId(clar.turn_id);
+    setLiveClarification(null);
+    setPendingQuestion(answerText);
+    setLiveText('');
+    setSteps(['应用补充条件']);
 
     const ctrl = new AbortController();
     abortRef.current = ctrl;
@@ -430,8 +498,7 @@ export function QueryPage() {
         },
         {
           onStage: (ev) => {
-            setStreamStage(ev.stage);
-            setStreamProgress(ev.progress);
+            addStep(ev.stage);
           },
           onClarification: (nextClar) => {
             setLiveClarification(nextClar);
@@ -442,10 +509,9 @@ export function QueryPage() {
           onResult: () => {
             setLiveClarification(null);
             setClarifyCustomInput('');
-            setStreamProgress(100);
           },
           onError: (err) => {
-            setStreamError(`[${err.error_code}] ${err.message}`);
+            setStreamError(err.message);
           },
         },
         ctrl.signal
@@ -455,16 +521,17 @@ export function QueryPage() {
         setStreamError(err instanceof ApiError ? err.message : (err as Error).message);
       }
     } finally {
-      setIsStreaming(false);
-      abortRef.current = null;
-      if (activeSessionId) {
-        void queryClient.invalidateQueries({ queryKey: ['session', activeSessionId] });
+      if (activeSessionId) await queryClient.invalidateQueries({ queryKey: ['session', activeSessionId] });
+      if (abortRef.current === ctrl) {
+        abortRef.current = null;
+        setIsStreaming(false);
       }
     }
   };
 
   const handleCancelStream = async () => {
     abortRef.current?.abort();
+    setLiveText('');
     if (activeTurnId) {
       try {
         await cancelQueryTurn(activeTurnId);
@@ -472,7 +539,6 @@ export function QueryPage() {
         // ignore if already terminal
       }
     }
-    setIsStreaming(false);
     message.info('已停止当前查询执行');
   };
 
@@ -591,7 +657,7 @@ export function QueryPage() {
     mutationFn: async () => {
       if (!fbTarget) throw new Error('缺少反馈上下文');
       let execId = fbTarget.executionId;
-      if (!execId) {
+      if (!execId && fbTarget.resultId) {
         const sqlMeta = await getQueryResultSql(fbTarget.resultId);
         execId = sqlMeta.execution_id;
       }
@@ -861,14 +927,15 @@ export function QueryPage() {
                   </div>
                 ) : (
                   currentSession?.turns.map((turn) => {
+                    if (isStreaming && pendingQuestion && activeTurnId === turn.id && !turn.clarification) return null;
                     const res = turn.result;
                     const pageState = res ? pagedRowsMap[res.result_id] : undefined;
                     const rowsToRender = pageState?.rows ?? res?.preview_rows ?? [];
-                    const activeChartMode = res
-                      ? chartKinds[res.result_id] ||
-                        ((res.chart_recommendation?.chart_type as ChartKind) || 'bar')
-                      : 'bar';
+                    const recommended = res?.chart_recommendation?.chart_type;
+                    const activeChartMode = res && chartKinds[res.result_id] ||
+                      (recommended === 'line' || recommended === 'bar' || recommended === 'pie' ? recommended : 'table');
                     const statusMeta = TURN_STATUS_META[turn.status];
+                    const evidence = turn.answer?.evidence;
 
                     return (
                       <div key={turn.id} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -881,6 +948,9 @@ export function QueryPage() {
                         <div className="dp-chat-assistant-row">
                           <DataPilotAvatar size={28} />
                           <div className="dp-chat-assistant-card">
+                            {completedSteps[turn.id] && turn.status === 'SUCCEEDED' && (
+                              <ReplySteps steps={completedSteps[turn.id]} complete />
+                            )}
                             {(statusMeta || turn.is_temporary_metric) && (
                               <Space wrap size={6} style={{ marginBottom: 12 }}>
                                 {statusMeta && <Tag color={statusMeta.color}>{statusMeta.label}</Tag>}
@@ -925,6 +995,58 @@ export function QueryPage() {
                                 />
                               )}
 
+                            {turn.answer && !turn.diagnosis_tree && !turn.sandbox_summary && (
+                              <div style={{ marginBottom: 12, lineHeight: 1.8, overflowWrap: 'anywhere' }}>
+                                <div style={{ whiteSpace: 'pre-wrap', fontSize: 15, color: '#111827' }}>{turn.answer.text}</div>
+                                {evidence && (
+                                  <div style={{ marginTop: 8 }}>
+                                    {(evidence.truncated || evidence.preview_only) && (
+                                      <div style={{ color: '#92400E', fontSize: 13 }}>
+                                        {evidence.truncated
+                                          ? '已达到查询上限，可能还有其他结果。'
+                                          : '表格仅展示部分结果，翻页可查看更多。'}
+                                      </div>
+                                    )}
+                                    <details style={{ fontSize: 13, color: '#4B5563' }}>
+                                      <summary style={{ cursor: 'pointer', width: 'fit-content', color: '#2563EB' }}>计算依据</summary>
+                                      <dl style={{ display: 'grid', gridTemplateColumns: 'max-content minmax(0, 1fr)',
+                                        gap: '5px 20px', padding: '10px 14px', background: '#F8FAFC',
+                                        border: '1px solid #E2E8F0', borderRadius: 6, margin: '6px 0' }}>
+                                        {evidence.facts.map((item, idx) => (
+                                          <div key={idx} style={{ display: 'contents' }}>
+                                            <dt style={{ color: '#64748B' }}>{item.label}</dt>
+                                            <dd style={{ margin: 0 }}>{item.value}</dd>
+                                          </div>
+                                        ))}
+                                      </dl>
+                                    </details>
+                                  </div>
+                                )}
+                                <Space wrap size={8} style={{ marginTop: 8 }}>
+                                  {turn.answer.needs_tables && currentDataset && currentSession.turns.at(-1)?.id === turn.id && (
+                                    <TableScope label={currentDataset.source_type === 'MYSQL' && currentDataset.table_count === 1 ? '查看可补充的表' : '调整问数范围'}
+                                      terms={[turn.question, ...(turn.answer.missing_concepts ?? [])]}
+                                      dataset={currentDataset} selected={tableIds}
+                                      disabled={isStreaming} onChange={ids => {
+                                        setTableIds(ids);
+                                        setQuestionInput(old => old || turn.question);
+                                      }} />
+                                  )}
+                                  {!isStreaming && currentSession.turns.at(-1)?.id === turn.id && turn.answer.suggestions?.map((q) => (
+                                    <Button key={q} size="small" disabled={isStreaming}
+                                      onClick={() => void handleAsk(q)}>{q}</Button>
+                                  ))}
+                                  {!res && turn.answer.kind !== 'stale' && <>
+                                    <Button size="small" type="text" icon={<LikeOutlined />}
+                                      onClick={() => setFbTarget({ turnId: turn.id, executionId: null, type: 'accurate' })}>准确</Button>
+                                    <Button size="small" type="text" icon={<DislikeOutlined />}
+                                      onClick={() => setFbTarget({ turnId: turn.id, executionId: null, type: 'inaccurate' })}>纠错</Button>
+                                    <Button size="small" type="text" icon={<NodeIndexOutlined />}
+                                      onClick={() => setTraceTurnId(turn.id)}>执行追踪</Button>
+                                  </>}
+                                </Space>
+                              </div>
+                            )}
                             {res ? (
                               <Space direction="vertical" size="middle" style={{ width: '100%' }}>
                                 {turn.diagnosis_tree && <DiagnosisTreeCard tree={turn.diagnosis_tree} />}
@@ -962,45 +1084,26 @@ export function QueryPage() {
                                   }}
                                 >
                                   <Space wrap>
-                                    <Tag color="green">共 {res.row_count} 行</Tag>
-                                    {typeof res.duration_ms === 'number' && (
-                                      <Tag>{res.duration_ms} ms</Tag>
-                                    )}
-                                    <Radio.Group
-                                      size="small"
-                                      value={activeChartMode}
-                                      onChange={(e) =>
-                                        setChartKinds((prev) => ({
-                                          ...prev,
-                                          [res.result_id]: e.target.value,
-                                        }))
-                                      }
-                                    >
-                                      <Radio.Button value="bar">柱状图</Radio.Button>
-                                      <Radio.Button value="line">折线图</Radio.Button>
-                                      <Radio.Button value="pie">饼图</Radio.Button>
-                                      <Radio.Button value="table">仅表格</Radio.Button>
-                                    </Radio.Group>
-                                  </Space>
-
-                                  <Space wrap>
-                                    <Button
-                                      size="small"
-                                      icon={<NodeIndexOutlined />}
-                                      onClick={() => setTraceTurnId(turn.id)}
-                                    >
-                                      执行追踪
-                                    </Button>
-                                    {res.sql_redacted && (
-                                      <Button
+                                    <Text type="secondary" style={{ fontSize: 13 }}>
+                                      {turn.answer?.kind === 'insight' ? '主查询' : '返回'} {res.row_count} 行
+                                    </Text>
+                                    {res.row_count > 1 && (
+                                      <Select<ChartKind | 'table'>
+                                        aria-label="展示方式"
                                         size="small"
-                                        icon={<BookOutlined />}
-                                        loading={stageExampleMutation.isPending && stageExampleMutation.variables === turn.id}
-                                        onClick={() => stageExampleMutation.mutate(turn.id)}
-                                      >
-                                        推荐为示例
-                                      </Button>
+                                        value={activeChartMode}
+                                        style={{ width: 100 }}
+                                        options={[
+                                          { value: 'bar', label: '柱状图' },
+                                          { value: 'line', label: '折线图' },
+                                          { value: 'pie', label: '饼图' },
+                                          { value: 'table', label: '仅表格' },
+                                        ]}
+                                        onChange={(value) => setChartKinds((prev) => ({ ...prev, [res.result_id]: value }))}
+                                      />
                                     )}
+                                  </Space>
+                                  <Space wrap>
                                     <Button
                                       size="small"
                                       icon={<DownloadOutlined />}
@@ -1048,6 +1151,16 @@ export function QueryPage() {
                                     >
                                       纠错
                                     </Button>
+                                    <Dropdown trigger={['click']} menu={{ items: [
+                                      { key: 'trace', icon: <NodeIndexOutlined />,
+                                        label: typeof res.duration_ms === 'number' ? `执行追踪 · ${res.duration_ms} ms` : '执行追踪',
+                                        onClick: () => setTraceTurnId(turn.id) },
+                                      res.sql_redacted ? { key: 'example', icon: <BookOutlined />,
+                                        label: '推荐为示例', disabled: stageExampleMutation.isPending,
+                                        onClick: () => stageExampleMutation.mutate(turn.id) } : null,
+                                    ] }}>
+                                      <Button size="small" type="text">更多</Button>
+                                    </Dropdown>
                                   </Space>
                                 </div>
 
@@ -1063,6 +1176,8 @@ export function QueryPage() {
                                       />
                                     )}
 
+                                    <details open={activeChartMode === 'table' && ((turn.answer?.kind !== 'insight' && !(turn.answer?.kind === 'calculation' && res.row_count === 1)) || chartKinds[res.result_id] === 'table')}>
+                                      <summary style={{ cursor: 'pointer', marginBottom: 8 }}>{turn.answer?.kind === 'insight' ? '查看主查询数据' : turn.answer?.kind === 'calculation' ? '查看统计结果' : '数据明细'}</summary>
                                     <Table
                                       size="small"
                                       rowKey={(_, idx) => String(idx)}
@@ -1081,6 +1196,7 @@ export function QueryPage() {
                                         key: col.name,
                                       }))}
                                     />
+                                    </details>
                                   </>
                                 )}
 
@@ -1125,7 +1241,7 @@ export function QueryPage() {
                                 )}
                               </Space>
                             ) : (
-                              turn.status !== 'WAITING_CLARIFICATION' && (
+                              !turn.answer && turn.status !== 'WAITING_CLARIFICATION' && (
                                 <Space wrap style={{ justifyContent: 'space-between', width: '100%' }}>
                                   <Text type="secondary">
                                     该轮次暂无结果展示（{statusMeta?.label || '未完成'}）
@@ -1147,18 +1263,20 @@ export function QueryPage() {
                   })
                 )}
 
-                {/* Live streaming / clarification / error block */}
+                {isStreaming && pendingQuestion && (
+                  <div className="dp-chat-user-row">
+                    <div className="dp-chat-user-bubble">{pendingQuestion}</div>
+                  </div>
+                )}
                 {(isStreaming || liveClarification || streamError) && (
                   <div className="dp-chat-assistant-row">
                     <DataPilotAvatar size={28} />
                     <div className="dp-chat-assistant-card">
-                      {isStreaming && (
-                        <div>
-                          <Progress percent={streamProgress} status="active" size="small" />
-                          <Text type="secondary" style={{ fontSize: 12.5 }}>
-                            {streamStage}
-                          </Text>
-                        </div>
+                      {isStreaming && !streamError && !liveClarification && (
+                        <>
+                          <ReplySteps steps={steps} complete={!!liveText} />
+                          {liveText && <div className="dp-live-answer">{liveText}</div>}
+                        </>
                       )}
 
                       {streamError && (
@@ -1225,7 +1343,12 @@ export function QueryPage() {
                 <Input.TextArea
                   variant="borderless"
                   autoSize={{ minRows: 1, maxRows: 4 }}
-                  placeholder="输入你的分析问题，按 Enter 发送，Shift + Enter 换行..."
+                  placeholder={{
+                    auto: '输入你的分析问题，按 Enter 发送，Shift + Enter 换行...',
+                    attribution: '输入两个周期和指标，例如 2025-03 相比 2025-02 销售额为何变化？',
+                    pareto: '输入分组和指标，例如按地区统计销售额',
+                    quantile: '输入分组和指标，例如按月统计订单数',
+                  }[analysisMode]}
                   value={questionInput}
                   disabled={isStreaming}
                   onChange={(e) => setQuestionInput(e.target.value)}
@@ -1246,9 +1369,28 @@ export function QueryPage() {
                     paddingTop: 4,
                   }}
                 >
-                  <Space size={6} style={{ color: '#6B7280', fontSize: 12 }}>
+                  <Space wrap size={6} style={{ color: '#6B7280', fontSize: 12 }}>
                     <DatabaseOutlined />
-                    <span>{currentDatasetName}</span>
+                    <span style={{ display: 'inline-block', maxWidth: '28vw', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{currentDatasetName}</span>
+                    {currentDataset && (currentDataset.table_count > 1 || currentDataset.source_type === 'MYSQL') && (
+                      <TableScope key={activeSessionId} dataset={currentDataset} selected={tableIds}
+                        onChange={setTableIds} disabled={isStreaming} />
+                    )}
+                    <Select
+                      aria-label="本次分析方式"
+                      size="small"
+                      variant="borderless"
+                      disabled={isStreaming}
+                      value={analysisMode}
+                      onChange={setAnalysisMode}
+                      style={{ width: 110 }}
+                      options={[
+                        { value: 'auto', label: '自动识别' },
+                        { value: 'attribution', label: '波动归因' },
+                        { value: 'pareto', label: '集中度分析' },
+                        { value: 'quantile', label: '分位数分析' },
+                      ]}
+                    />
                   </Space>
 
                   {isStreaming ? (

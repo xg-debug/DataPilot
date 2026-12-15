@@ -41,3 +41,8 @@ class DatasetCreateRequest(BaseModel):
     selected_tables: List[str] = Field(default_factory=list)
     csv_encoding: Optional[CsvEncoding] = None
     timezone: str = Field(default="Asia/Shanghai", min_length=1, max_length=64)
+
+
+class AddMysqlTablesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    selected_tables: List[str] = Field(min_length=1, max_length=100)

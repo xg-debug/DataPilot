@@ -77,6 +77,82 @@ interface MysqlConnFormValues {
   password: string;
 }
 
+function MysqlTableLinks({ tables, selected, onAdd }: {
+  tables: MysqlAvailableTableDto[];
+  selected: string[];
+  onAdd: (name: string) => void;
+}) {
+  const links = useMemo(() => {
+    const available = new Set(tables.map(t => t.name));
+    const picked = new Set(selected);
+    const neighbors = new Map<string, Set<string>>(selected.map(name => [name, new Set()]));
+    const suggestions = new Map<string, string[]>();
+    const paths: string[] = [];
+    for (const table of tables) {
+      for (const fk of table.foreign_keys ?? []) {
+        const from = table.name;
+        const to = fk.target_table;
+        if (from === to || !available.has(to) || (!picked.has(from) && !picked.has(to))) continue;
+        const path = fk.columns.map((col, i) => `${from}.${col} → ${to}.${fk.target_columns[i]}`).join('、');
+        if (picked.has(from) && picked.has(to)) {
+          paths.push(path);
+          neighbors.get(from)?.add(to);
+          neighbors.get(to)?.add(from);
+        } else {
+          const name = picked.has(from) ? to : from;
+          const reasons = suggestions.get(name) ?? [];
+          reasons.push(path);
+          suggestions.set(name, reasons);
+        }
+      }
+    }
+    const visited = new Set<string>();
+    let groups = 0;
+    for (const name of selected) {
+      if (visited.has(name)) continue;
+      groups++;
+      const stack = [name];
+      while (stack.length) {
+        const item = stack.pop()!;
+        if (visited.has(item)) continue;
+        visited.add(item);
+        neighbors.get(item)?.forEach(next => stack.push(next));
+      }
+    }
+    return { paths, groups, suggestions: Array.from(suggestions) };
+  }, [tables, selected]);
+
+  return (
+    <div style={{ padding: '10px 14px', background: '#F8FAFC', border: '1px solid #E2E8F0',
+      borderRadius: 8, fontSize: 13, color: '#4B5563', overflowWrap: 'anywhere' }}>
+      {selected.length < 2
+        ? selected.length === 0 ? '先选择一张业务表，系统会根据数据库外键推荐相关表。'
+          : links.suggestions.length ? '可直接创建单表数据集，也可加入相关表一起分析。'
+          : '未发现直接外键。需要联合分析时，可继续勾选其他表，创建后配置关联。'
+        : links.groups > 1
+          ? `已选 ${selected.length} 张表，按外键分为 ${links.groups} 组。可补选中间表，或创建后手动配置跨组关系。`
+          : `已选 ${selected.length} 张表。创建后请核对并启用关系，再进行跨表问数。`}
+      {links.paths.length > 0 && (
+        <details style={{ marginTop: 6 }}>
+          <summary style={{ cursor: 'pointer' }}>查看待确认的关联（{links.paths.length}）</summary>
+          {links.paths.map((path, i) => <div key={i}>{path}</div>)}
+        </details>
+      )}
+      {links.suggestions.length > 0 && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8,
+          marginTop: 8, maxHeight: 96, overflowY: 'auto' }}>
+          <Text strong>外键关联表</Text>
+          {links.suggestions.map(([name, reasons]) => (
+            <Tooltip key={name} title={reasons.join('；')}>
+              <Button size="small" onClick={() => onAdd(name)}>加入 {name}</Button>
+            </Tooltip>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function CreateDatasetPage() {
   const navigate = useNavigate();
   const location = useLocation();
@@ -112,7 +188,18 @@ export function CreateDatasetPage() {
   const [selectedConnId, setSelectedConnId] = useState<string | undefined>(navState?.datasourceId);
   const [availableMysqlTables, setAvailableMysqlTables] = useState<MysqlAvailableTableDto[]>([]);
   const [selectedMysqlTables, setSelectedMysqlTables] = useState<string[]>([]);
+  // The connection form unmounts when the table picker opens. Keep only the
+  // validated connection in memory, outside query cache and navigation state.
+  const testedConnection = useRef<MysqlConnFormValues | null>(null);
+  const connectionChoiceMade = useRef(false);
   const [mysqlTested, setMysqlTested] = useState(false);
+  const resetConnection = () => {
+    testedConnection.current = null;
+    setMysqlTested(false);
+    setMysqlServerVersion('');
+    setAvailableMysqlTables([]);
+    setSelectedMysqlTables([]);
+  };
   const [mysqlServerVersion, setMysqlServerVersion] = useState<string>('');
   const [newConnForm] = Form.useForm<MysqlConnFormValues>();
 
@@ -129,7 +216,8 @@ export function CreateDatasetPage() {
   const datasources = datasourcesQuery.data?.items || [];
 
   useEffect(() => {
-    if (!navState?.datasourceId && datasources.length > 0 && connSourceMode === 'NEW' && !mysqlTested) {
+    if (!connectionChoiceMade.current && !navState?.datasourceId && datasources.length > 0 && connSourceMode === 'NEW' && !mysqlTested) {
+      connectionChoiceMade.current = true;
       setConnSourceMode('EXISTING');
       setSelectedConnId(datasources[0].id);
     }
@@ -197,14 +285,18 @@ export function CreateDatasetPage() {
 
   const testMysqlMutation = useMutation({
     mutationFn: async () => {
+      resetConnection();
       const vals = await newConnForm.validateFields();
-      return testDatasource({
+      const config = {
         host: vals.host.trim(),
         port: Number(vals.port),
         database: vals.database.trim(),
         username: vals.username.trim(),
         password: vals.password,
-      });
+      };
+      const res = await testDatasource(config);
+      testedConnection.current = { ...config, name: vals.name.trim() };
+      return res;
     },
     onSuccess: (res) => {
       setMysqlTested(true);
@@ -212,11 +304,7 @@ export function CreateDatasetPage() {
       setAvailableMysqlTables(res.available_tables);
       setSelectedMysqlTables([]);
       setPreviewTargetName(res.available_tables[0]?.name);
-      const connName = newConnForm.getFieldValue('name') as string | undefined;
-      const dbName = newConnForm.getFieldValue('database') as string | undefined;
-      if (!datasetName.trim()) {
-        setDatasetName((connName || dbName || '').trim());
-      }
+      if (!datasetName.trim()) setDatasetName(testedConnection.current?.name ?? '');
       if (res.available_tables.length === 0) {
         message.warning('连接成功，但未探测到可读的数据表或视图');
       } else {
@@ -277,16 +365,15 @@ export function CreateDatasetPage() {
 
       let dsConnId = selectedConnId;
       if (connSourceMode === 'NEW') {
-        const vals = await newConnForm.validateFields();
-        const createdConn = await createDatasource({
-          name: (vals.name || `${vals.host}_${vals.database}`).trim(),
-          host: vals.host.trim(),
-          port: Number(vals.port),
-          database: vals.database.trim(),
-          username: vals.username.trim(),
-          password: vals.password,
-        });
+        const config = testedConnection.current;
+        if (!config) throw new Error('连接信息已失效，请返回上一步重新测试连接');
+        const createdConn = await createDatasource(config);
         dsConnId = createdConn.id;
+        // If dataset creation fails, retry against the saved connection.
+        testedConnection.current = null;
+        newConnForm.setFieldValue('password', undefined);
+        setSelectedConnId(dsConnId);
+        setConnSourceMode('EXISTING');
         void queryClient.invalidateQueries({ queryKey: ['datasources'] });
       }
       if (!dsConnId) {
@@ -306,7 +393,11 @@ export function CreateDatasetPage() {
       void queryClient.invalidateQueries({ queryKey: ['datasets'] });
       void queryClient.invalidateQueries({ queryKey: ['datasources'] });
       void queryClient.invalidateQueries({ queryKey: ['workspace-summary'] });
-      navigate(`/datasets/${created.id}`);
+      if (created.table_count > 1) {
+        navigate(`/semantics?datasetId=${encodeURIComponent(created.id)}&tab=relations`);
+      } else {
+        navigate(`/datasets/${created.id}`);
+      }
     },
     onError: (err) => {
       message.error(err instanceof ApiError ? err.message : (err as Error).message);
@@ -707,9 +798,11 @@ export function CreateDatasetPage() {
               {datasources.length > 0 && (
                 <Segmented
                   value={connSourceMode}
+                  disabled={testMysqlMutation.isPending || loadExistingTablesMutation.isPending}
                   onChange={(val) => {
+                    connectionChoiceMade.current = true;
+                    resetConnection();
                     setConnSourceMode(val as 'EXISTING' | 'NEW');
-                    setAvailableMysqlTables([]);
                   }}
                   options={[
                     { label: `选择已有连接 (${datasources.length})`, value: 'EXISTING' },
@@ -766,13 +859,10 @@ export function CreateDatasetPage() {
                     form={newConnForm}
                     layout="vertical"
                     initialValues={{ port: 3306 }}
-                    onValuesChange={(changed) => {
-                      const connKeys = ['host', 'port', 'database', 'username', 'password'];
-                      if (Object.keys(changed).some((k) => connKeys.includes(k))) {
-                        setMysqlTested(false);
-                        setMysqlServerVersion('');
-                        setAvailableMysqlTables([]);
-                      }
+                    disabled={testMysqlMutation.isPending}
+                    onValuesChange={() => {
+                      connectionChoiceMade.current = true;
+                      resetConnection();
                     }}
                   >
                     <Row gutter={16}>
@@ -780,7 +870,7 @@ export function CreateDatasetPage() {
                         <Form.Item
                           name="name"
                           label="连接名称"
-                          rules={[{ required: true, message: '请输入连接名称' }]}
+                          rules={[{ required: true, whitespace: true, message: '请输入连接名称' }]}
                         >
                           <Input placeholder="例如：业务订单只读库" />
                         </Form.Item>
@@ -789,7 +879,7 @@ export function CreateDatasetPage() {
                         <Form.Item
                           name="database"
                           label="数据库名"
-                          rules={[{ required: true, message: '请输入数据库名' }]}
+                          rules={[{ required: true, whitespace: true, message: '请输入数据库名' }]}
                         >
                           <Input placeholder="例如：sales_analytics" />
                         </Form.Item>
@@ -798,7 +888,7 @@ export function CreateDatasetPage() {
                         <Form.Item
                           name="host"
                           label="主机地址"
-                          rules={[{ required: true, message: '请输入主机地址' }]}
+                          rules={[{ required: true, whitespace: true, message: '请输入主机地址' }]}
                         >
                           <Input placeholder="例如：rm-xxx.mysql.rds.aliyuncs.com" />
                         </Form.Item>
@@ -816,7 +906,7 @@ export function CreateDatasetPage() {
                         <Form.Item
                           name="username"
                           label="只读账号"
-                          rules={[{ required: true, message: '请输入只读账号' }]}
+                          rules={[{ required: true, whitespace: true, message: '请输入只读账号' }]}
                         >
                           <Input placeholder="输入只读数据库账号" autoComplete="off" />
                         </Form.Item>
@@ -868,7 +958,7 @@ export function CreateDatasetPage() {
                   marginTop: 8,
                 }}
               >
-                <Button onClick={() => setStep(0)}>上一步</Button>
+                <Button disabled={testMysqlMutation.isPending || loadExistingTablesMutation.isPending} onClick={() => setStep(0)}>上一步</Button>
                 <Space>
                   {connSourceMode === 'NEW' && (
                     <Button
@@ -935,6 +1025,11 @@ export function CreateDatasetPage() {
                 </Col>
               </Row>
 
+              {mode === 'MYSQL' && (
+                <MysqlTableLinks tables={availableMysqlTables} selected={selectedMysqlTables}
+                  onAdd={(name) => { handleToggleItem(name, true); setPreviewTargetName(name); setTableSearch(''); }}
+                />
+              )}
               <div className="dp-table-picker-grid">
                 {/* Left pane: Table/Sheet Checklist */}
                 <div className="dp-table-picker-pane">
@@ -1248,7 +1343,7 @@ export function CreateDatasetPage() {
               </div>
 
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginTop: 4 }}>
-                <Button onClick={() => setStep(1)}>上一步</Button>
+                <Button disabled={isSubmitting} onClick={() => setStep(1)}>上一步</Button>
                 <Space size={16}>
                   {mode === 'FILE' && (
                     <Checkbox
@@ -1270,7 +1365,7 @@ export function CreateDatasetPage() {
                       }
                     }}
                   >
-                    完成并创建数据集
+                    {mode === 'MYSQL' && selectedCount > 1 ? '创建数据集并核对表关系' : '完成并创建数据集'}
                   </Button>
                 </Space>
               </div>
